@@ -32,6 +32,7 @@ def request_approval():
         session["user_id"],
         data.get("request_type"),
         data.get("reason"),
+        line_no=data.get("line_no"),
     )
     return jsonify({"success": True, "data": result}), 201
 

@@ -93,6 +93,59 @@ def test_exceptions_report(client):
     movements.assert_called_once_with(1, "2026-11-01", "2026-11-30")
 
 
+def test_all_generated_reports_are_downloadable_pdfs(client, monkeypatch):
+    from app.routes import reports
+
+    report_results = {
+        "get_sales_summary": {},
+        "get_daily_sales": [],
+        "get_payment_method_report": [],
+        "get_product_sales_report": [],
+        "get_inventory_report": [],
+        "get_cashier_sales_report": [],
+        "get_shift_cash_report": [],
+        "get_void_refund_report": [],
+        "get_discount_exception_report": [],
+        "get_pending_request_report": [],
+        "get_stock_movement_report": [],
+    }
+    for service_name, result in report_results.items():
+        monkeypatch.setattr(
+            reports.report_service,
+            service_name,
+            lambda *args, _result=result: _result,
+        )
+
+    for report_name in (
+        "sales",
+        "product-performance",
+        "inventory",
+        "staff-cash",
+        "exceptions",
+    ):
+        with login(client):
+            response = client.get(
+                f"/reports/{report_name}/pdf"
+                + ("" if report_name == "inventory" else DATES)
+            )
+
+        assert response.status_code == 200
+        assert response.mimetype == "application/pdf"
+        assert response.headers["Content-Disposition"].startswith("attachment;")
+        assert response.data.startswith(b"%PDF-")
+
+
+def test_unknown_generated_report_type_returns_404(client):
+    with login(client):
+        response = client.get("/reports/not-a-report/pdf")
+
+    assert response.status_code == 404
+    assert response.json == {
+        "success": False,
+        "message": "Report type not found.",
+    }
+
+
 def test_reports_require_login(client):
     for url in (
         "/reports/sales", "/reports/product-performance", "/reports/inventory",

@@ -272,6 +272,9 @@ def insert_movement(
     movement_type,
     quantity,
     reason,
+    transaction_id=None,
+    line_no=None,
+    expiry_date=None,
 ):
     """
     Insert a stock movement within an existing database transaction.
@@ -280,25 +283,40 @@ def insert_movement(
     This function does not commit independently.
     """
     quantity = quantity_decimal(quantity)
+    if (transaction_id is None) != (line_no is None):
+        raise DatabaseError(
+            "Transaction ID and line number must be provided together.", 400
+        )
+    if transaction_id is not None:
+        transaction_id = positive_id(transaction_id, "Transaction ID")
+        line_no = positive_id(line_no, "Line number")
+    expiry_date = optional_date(expiry_date)
+    if expiry_date is not None and not (
+        movement_type == "Stock In" and reason == "Delivery"
+    ):
+        raise DatabaseError("Expiry date can only be set for a delivery.", 400)
+
+    columns = [
+        "product_id",
+        "user_id",
+        "movement_type",
+        "quantity",
+        "reason",
+    ]
+    values = [product_id, user_id, movement_type, quantity, reason]
+    if transaction_id is not None:
+        columns.extend(("transaction_id", "line_no"))
+        values.extend((transaction_id, line_no))
+    if expiry_date is not None:
+        columns.append("expiry_date")
+        values.append(expiry_date)
 
     cursor.execute(
-        """
-        INSERT INTO stock_movement (
-            product_id,
-            user_id,
-            movement_type,
-            quantity,
-            reason
-        )
-        VALUES (%s, %s, %s, %s, %s)
+        f"""
+        INSERT INTO stock_movement ({", ".join(columns)})
+        VALUES ({", ".join(["%s"] * len(values))})
         """,
-        (
-            product_id,
-            user_id,
-            movement_type,
-            quantity,
-            reason,
-        ),
+        tuple(values),
     )
 
     return cursor.lastrowid
@@ -310,6 +328,7 @@ def log_manual_movement(
     movement_type,
     quantity,
     reason,
+    expiry_date=None,
 ):
     """
     Record manual stock movement.
@@ -337,6 +356,11 @@ def log_manual_movement(
             raise DatabaseError("An adjustment cannot be 0.", 400)
     elif quantity <= 0:
         raise DatabaseError("Quantity must be above 0.", 400)
+    expiry_date = optional_date(expiry_date)
+    if expiry_date is not None and not (
+        movement_type == "Stock In" and reason == "Delivery"
+    ):
+        raise DatabaseError("Expiry date can only be set for a delivery.", 400)
 
     with db_transaction() as cursor:
         cursor.execute(
@@ -364,6 +388,7 @@ def log_manual_movement(
             movement_type,
             quantity,
             reason,
+            expiry_date=expiry_date,
         )
 
         cursor.execute(
@@ -459,6 +484,7 @@ def create_product(product_data, user_id):
                 "Stock In",
                 product["current_stock"],
                 "Delivery",
+                expiry_date=product["expiry_date"],
             )
             cursor.execute(
                 "SELECT current_stock FROM products WHERE product_id = %s",
@@ -698,6 +724,9 @@ def get_stock_movements(
             sm.movement_type,
             sm.quantity,
             sm.reason,
+            sm.transaction_id,
+            sm.line_no,
+            sm.expiry_date,
             sm.date_time
         FROM stock_movement sm
         JOIN products p
@@ -733,6 +762,32 @@ def get_stock_movements(
 
     query += " ORDER BY sm.date_time DESC, sm.movement_id DESC"
 
+    return fetch_all(query, tuple(params))
+
+
+def get_stock_batches(sku=None):
+    """Return FIFO batches in the order stock is consumed."""
+    query = """
+        SELECT
+            sb.batch_id,
+            sb.product_id,
+            p.sku,
+            p.name AS product_name,
+            sb.source_movement_id,
+            sb.received_at,
+            sb.quantity_received,
+            sb.quantity_remaining,
+            sb.expiry_date
+        FROM stock_batches sb
+        JOIN products p ON p.product_id = sb.product_id
+    """
+    params = []
+
+    if sku is not None:
+        query += " WHERE p.sku = %s"
+        params.append(required_text(sku, "SKU", 30).upper())
+
+    query += " ORDER BY p.name, sb.received_at, sb.batch_id"
     return fetch_all(query, tuple(params))
 
 

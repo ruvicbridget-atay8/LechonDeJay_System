@@ -330,6 +330,8 @@ def checkout(
                 "Stock Out",
                 line["quantity"],
                 "Sale",
+                transaction_id,
+                line["line_no"],
             )
 
     return {

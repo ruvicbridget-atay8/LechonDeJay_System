@@ -69,6 +69,7 @@ def log_stock_movement():
         movement_type=parse_movement_type(data.get("movement_type")),
         quantity=data.get("quantity"),
         reason=data.get("reason"),
+        expiry_date=data.get("expiry_date"),
     )
     return jsonify(json_safe({
         "success": True,
@@ -91,3 +92,12 @@ def list_stock_movements():
         end_date=parse_date(request.args.get("end_date"), "end_date"),
     )
     return jsonify(json_safe({"success": True, "movements": movements}))
+
+
+@stock_bp.route("/batches", methods=["GET"])
+@role_required("Admin")
+def list_stock_batches():
+    batches = inventory_service.get_stock_batches(
+        sku=request.args.get("sku"),
+    )
+    return jsonify(json_safe({"success": True, "batches": batches}))

@@ -175,7 +175,16 @@ def test_checkout_cash_and_stock_out(transaction, monkeypatch):
     assert result["status"] == "Completed"
     assert re.fullmatch(r"\d{6}-[A-F0-9]{6}", result["order_number"])
     assert len(movements) == 1
-    assert movements[0] == (cursor, 1, 5, "Stock Out", Decimal("2"), "Sale")
+    assert movements[0] == (
+        cursor,
+        1,
+        5,
+        "Stock Out",
+        Decimal("2"),
+        "Sale",
+        77,
+        1,
+    )
     assert any("INSERT INTO transactions" in sql for sql, _ in cursor.executed)
     assert any("INSERT INTO transaction_items" in sql for sql, _ in cursor.executed)
 
