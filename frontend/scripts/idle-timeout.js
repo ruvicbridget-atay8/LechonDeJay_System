@@ -78,9 +78,11 @@ export function startIdleTimeout(user, onTimeout) {
       size: "small",
       content: `
         <p>You will be logged out in <strong id="idle-countdown">${secondsRemaining}</strong> seconds due to inactivity.</p>
-        <button type="button" class="btn btn--primary btn--block" id="idle-stay-logged-in">
-          Stay logged in
-        </button>
+        <div class="idle-warning-actions">
+          <button type="button" class="btn btn--primary btn--block" id="idle-stay-logged-in">
+            Stay logged in
+          </button>
+        </div>
       `,
       onClose: () => {
         if (previousModal) {
@@ -153,7 +155,8 @@ export function startIdleTimeout(user, onTimeout) {
     if (remaining <= WARNING_MS) {
       showWarning(Math.ceil(remaining / 1000));
       const countdown = warning?.element.querySelector("#idle-countdown");
-      if (countdown) countdown.textContent = String(Math.ceil(remaining / 1000));
+      if (countdown)
+        countdown.textContent = String(Math.ceil(remaining / 1000));
     }
 
     if (currentTime - lastActivityAt < IDLE_TIMEOUT_MS) {

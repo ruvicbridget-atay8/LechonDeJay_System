@@ -138,6 +138,10 @@
   overflow-y: auto;
 }
 
+.idle-warning-actions {
+  margin-top: 18px;
+}
+
 .modal-close {
   width: 35px;
   height: 35px;
