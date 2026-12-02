@@ -3,6 +3,7 @@
 import * as api from "./api.js";
 import { escapeHTML, openModal } from "./components.js";
 import { addPasswordToggle } from "./password-toggle.js";
+import { registerDraftForm } from "./drafts.js";
 
 // ---------- CUSTOM ACCOUNT NOTICE ----------
 function showAccountNotice(title, message, type = "success") {
@@ -507,19 +508,30 @@ export function renderAccounts(container, currentUser) {
     const closeModal = () => modal.remove();
 
     const form = modal.querySelector("#account-form");
+    const accountDraft = registerDraftForm(
+      form,
+      currentUser.id,
+      "account-add",
+    );
     const errorMessage = modal.querySelector("#account-form-error");
     const saveButton = modal.querySelector("#save-account-btn");
 
+    const discardAccountForm = () => {
+      accountDraft.clear();
+      accountDraft.dispose();
+      closeModal();
+    };
+
     modal
       .querySelector("#close-account-form")
-      .addEventListener("click", closeModal);
+      .addEventListener("click", discardAccountForm);
 
     modal
       .querySelector("#cancel-account")
-      .addEventListener("click", closeModal);
+      .addEventListener("click", discardAccountForm);
 
     modal.addEventListener("click", (event) => {
-      if (event.target === modal) closeModal();
+      if (event.target === modal) discardAccountForm();
     });
 
     // ---------- SAVE ACCOUNT ----------
@@ -547,6 +559,8 @@ export function renderAccounts(container, currentUser) {
 
         await api.createUser(data);
 
+        accountDraft.clear();
+        accountDraft.dispose();
         closeModal();
 
         await loadAccounts();

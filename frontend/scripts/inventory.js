@@ -7,6 +7,7 @@ import {
   escapeHTML,
   openModal,
 } from "./components.js";
+import { registerDraftForm } from "./drafts.js";
 
 let cloudinaryCloudName = "";
 
@@ -262,16 +263,26 @@ function productFormContent(product = null, categories = []) {
 }
 
 // ---------- ADD / EDIT PRODUCT MODAL ----------
-function renderProductModal(table, categories, product = null) {
+function renderProductModal(table, categories, user, product = null) {
   const editing = Boolean(product);
+  let productDraft = null;
 
   const modal = openModal({
     title: editing ? "Edit Product" : "Add Product",
     content: productFormContent(product, categories),
     size: "medium",
+    onClose: () => {
+      productDraft?.clear();
+      productDraft?.dispose();
+    },
   });
 
   const form = modal.element.querySelector("#product-form");
+  productDraft = registerDraftForm(
+    form,
+    user.id,
+    editing ? `product-edit:${product.sku}` : "product-add",
+  );
   const categoryInput = form.querySelector("#product-category");
   const wholeFields = form.querySelector("#whole-lechon-fields");
   const sizeInput = form.querySelector("#product-size");
@@ -316,6 +327,7 @@ function renderProductModal(table, categories, product = null) {
   categoryInput.addEventListener("change", updateWholeLechonFields);
 
   form.querySelector("#cancel-product").addEventListener("click", () => {
+    productDraft.clear();
     modal.close();
   });
 
@@ -393,6 +405,7 @@ function renderProductModal(table, categories, product = null) {
     }
 
     if (previewUrl) URL.revokeObjectURL(previewUrl);
+    productDraft.clear();
     modal.close();
 
     try {
@@ -878,7 +891,7 @@ export async function renderInventory(container, user) {
 
     if (addButton && user?.role === "Admin") {
       addButton.addEventListener("click", () => {
-        renderProductModal(table, categories);
+        renderProductModal(table, categories, user);
       });
     }
 
@@ -923,7 +936,7 @@ export async function renderInventory(container, user) {
         }
 
         if (editButton) {
-          renderProductModal(table, categories, product);
+          renderProductModal(table, categories, user, product);
         } else {
           renderArchiveConfirmation(table, product);
         }

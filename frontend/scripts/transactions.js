@@ -9,6 +9,7 @@ import {
   escapeHTML,
   showAlertPopup,
 } from "./components.js";
+import { registerDraftForm } from "./drafts.js";
 
 const formatCurrency = (amount) =>
   `₱ ${Number(amount || 0).toLocaleString("en-PH", {
@@ -512,11 +513,28 @@ function showTransactionDetails(transaction, user, container) {
       </div>
     `;
 
+  const requestDraftKey = `void-refund:${transaction.transactionId}`;
+  let requestDraft = null;
+  let adminVoidDraft = null;
   const modal = openModal({
     title: "Transaction Details",
     content,
     size: "large",
+    onClose: () => {
+      requestDraft?.clear();
+      requestDraft?.dispose();
+      adminVoidDraft?.clear();
+      adminVoidDraft?.dispose();
+    },
   });
+  const requestForm = modal.element.querySelector("#void-refund-form");
+  requestDraft = requestForm
+    ? registerDraftForm(requestForm, user.id, requestDraftKey)
+    : null;
+  const adminVoidForm = modal.element.querySelector("#admin-void-form");
+  adminVoidDraft = adminVoidForm
+    ? registerDraftForm(adminVoidForm, user.id, requestDraftKey)
+    : null;
 
   const kitchenButton = modal?.element?.querySelector("#print-kitchen-ticket");
   const receiptButton = modal?.element?.querySelector("#print-transaction-receipt");
@@ -603,6 +621,7 @@ if (user.role === "Admin") {
   cancelBtn?.addEventListener("click", () => {
     if (!voidForm) return;
 
+    adminVoidDraft?.clear();
     voidForm.reset();
     voidForm.hidden = true;
     voidBtn.disabled = false;
@@ -640,6 +659,7 @@ if (user.role === "Admin") {
         reasonText
       );
 
+      adminVoidDraft?.clear();
       modal?.close?.();
 
       await renderTransactions(container, user);
@@ -657,7 +677,7 @@ if (user.role === "Admin") {
   return;
 }
 
-  const form = modal?.element?.querySelector("#void-refund-form");
+  const form = requestForm;
 
   if (!form) return;
 
@@ -692,6 +712,7 @@ if (user.role === "Admin") {
         staff: user.name,
       });
 
+      requestDraft?.clear();
       modal.close();
       showRequestSuccess(container, user);
     } catch (error) {

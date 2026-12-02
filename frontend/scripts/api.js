@@ -1,9 +1,32 @@
 // api.js: session authentication plus application data.
+import { saveOpenDrafts } from "./drafts.js";
+
 const readData = (id) =>
   JSON.parse(document.getElementById(id)?.textContent || "[]");
 
 const API_BASE_URL = "https://lechon-de-jay-system.onrender.com";
+export const INACTIVITY_LOGOUT_MESSAGE =
+  "You were logged out due to inactivity.";
 let memorySession = null;
+let sessionRedirecting = false;
+
+export function redirectToLogin(message = INACTIVITY_LOGOUT_MESSAGE) {
+  if (sessionRedirecting) return;
+  sessionRedirecting = true;
+  try {
+    sessionStorage.setItem("lechon_login_message", message);
+  } catch {
+    // The app still redirects if session storage is unavailable.
+  }
+  window.location.replace(window.location.pathname);
+}
+
+export function handleExpiredSession() {
+  if (sessionRedirecting) return;
+  saveOpenDrafts();
+  memorySession = null;
+  redirectToLogin(INACTIVITY_LOGOUT_MESSAGE);
+}
 
 // ---------- Login and Session ----------
 function sessionUser(data) {
@@ -44,7 +67,10 @@ async function authRequest(path, options = {}, allowUnauthenticated = false) {
     // The status code below remains authoritative for non-JSON responses.
   }
 
-  if (allowUnauthenticated && response.status === 401) return null;
+  if (response.status === 401) {
+    if (allowUnauthenticated) return null;
+    if (path !== "/auth/login") handleExpiredSession();
+  }
   if (!response.ok) {
     throw new Error(
       (data && data.message) || `Authentication request failed (${response.status}).`,
@@ -97,10 +123,13 @@ export async function getCurrentUser() {
 }
 
 export async function logout() {
-  const data = await authRequest("/auth/logout", { method: "POST" }, true);
-  memorySession = null;
-  if (data && data.success !== true) {
-    throw new Error(data.message || "Unable to log out.");
+  try {
+    const data = await authRequest("/auth/logout", { method: "POST" }, true);
+    if (data && data.success !== true) {
+      throw new Error(data.message || "Unable to log out.");
+    }
+  } finally {
+    memorySession = null;
   }
 }
 
@@ -122,9 +151,7 @@ async function usersRequest(path, options = {}) {
     // Preserve the HTTP error when the backend returns a non-JSON response.
   }
 
-  if (response.status === 401) {
-    window.location.reload();
-  }
+  if (response.status === 401) handleExpiredSession();
   if (!response.ok) {
     throw new Error(
       (data && data.message) || `Users request failed (${response.status}).`,
@@ -226,9 +253,7 @@ async function inventoryRequest(path, options = {}) {
     // Keep the HTTP status authoritative for non-JSON responses.
   }
 
-  if (response.status === 401) {
-    window.location.reload();
-  }
+  if (response.status === 401) handleExpiredSession();
   if (!response.ok) {
     throw new Error(
       (data && data.message) || `Inventory request failed (${response.status}).`,
@@ -382,7 +407,7 @@ export async function uploadProductImage(productId, file) {
   } catch {
     // Keep the HTTP status authoritative for non-JSON responses.
   }
-  if (response.status === 401) window.location.reload();
+  if (response.status === 401) handleExpiredSession();
   if (!response.ok) {
     throw new Error(data?.message || `Image upload failed (${response.status}).`);
   }

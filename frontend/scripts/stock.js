@@ -8,6 +8,7 @@ import {
   escapeHTML,
   openModal,
 } from "./components.js";
+import { loadDraft, registerDraftForm } from "./drafts.js";
 
 // ---------- DATE FORMAT ----------
 const formatDate = (dateTime) => {
@@ -82,7 +83,7 @@ function showStockNotice(title, message, type = "success") {
 }
 
 // ---------- RENDER STOCK MOVEMENT ----------
-export async function renderStock(container) {
+export async function renderStock(container, user) {
   container.innerHTML = `
     <h1 class="page-title">Stock Movement</h1>
     <p class="muted">Loading stock movement records...</p>
@@ -190,9 +191,14 @@ export async function renderStock(container) {
             </option>
           `).join("");
 
+          let movementDraft = null;
           const modal = openModal({
             title: "Log Stock Movement",
             size: "medium",
+            onClose: () => {
+              movementDraft?.clear();
+              movementDraft?.dispose();
+            },
 
             content: `
               <form id="stock-movement-form"
@@ -289,6 +295,17 @@ export async function renderStock(container) {
           const reasonInput = form.querySelector("#movement-reason");
           const errorMessage = form.querySelector("#movement-error");
           const saveButton = form.querySelector("#save-stock-movement");
+          const previousMovementDraft = loadDraft(
+            user.id,
+            "stock-movement",
+          );
+          if (
+            ["in", "out", "adjustment"].includes(
+              previousMovementDraft?.movementType?.value,
+            )
+          ) {
+            typeInput.value = previousMovementDraft.movementType.value;
+          }
 
           // ---------- UPDATE QUANTITY INSTRUCTIONS ----------
           function updateQuantityInstructions() {
@@ -337,11 +354,18 @@ export async function renderStock(container) {
             "change",
             updateQuantityInstructions
           );
+          updateQuantityInstructions();
+          movementDraft = registerDraftForm(
+            form,
+            user.id,
+            "stock-movement",
+          );
 
           // ---------- CANCEL ----------
           form
             .querySelector("#cancel-stock-movement")
             .addEventListener("click", () => {
+              movementDraft.clear();
               modal.close();
             });
 
@@ -374,6 +398,7 @@ export async function renderStock(container) {
                 reason: formData.get("reason"),
               });
 
+              movementDraft.clear();
               modal.close();
               try {
                 table.setData(await api.getStockMovements());
