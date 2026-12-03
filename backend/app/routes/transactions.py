@@ -1,4 +1,4 @@
-from datetime import date
+from datetime import datetime, timedelta, timezone
 
 from flask import Blueprint, jsonify, request, session
 
@@ -7,6 +7,7 @@ from app.services import DatabaseError, role_required
 from .serialization import json_safe
 
 transactions_bp = Blueprint("transactions", __name__)
+PHILIPPINES_TIME = timezone(timedelta(hours=8), "PHT")
 
 
 def json_body():
@@ -71,7 +72,7 @@ def checkout():
 @transactions_bp.route("/transactions", methods=["GET"])
 @role_required("Cashier", "Admin")
 def list_transactions():
-    today = date.today().isoformat()
+    today = datetime.now(PHILIPPINES_TIME).date().isoformat()
 
     return respond(
         transaction_service.list_transactions(

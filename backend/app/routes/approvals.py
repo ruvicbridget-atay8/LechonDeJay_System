@@ -33,6 +33,7 @@ def request_approval():
         data.get("request_type"),
         data.get("reason"),
         line_no=data.get("line_no"),
+        requested_quantity=data.get("requested_quantity"),
     )
     return jsonify({"success": True, "data": result}), 201
 

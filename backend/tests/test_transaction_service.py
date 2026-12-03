@@ -1,6 +1,6 @@
 import re
 from contextlib import contextmanager
-from datetime import date
+from datetime import datetime
 from decimal import Decimal
 
 import pytest
@@ -87,6 +87,13 @@ def test_date_range_rejects_max_date():
         svc._date_range,
         "2026-11-01",
         "9999-12-31",
+    )
+
+
+def test_date_range_uses_philippines_calendar_days():
+    assert svc._date_range("2026-11-01", "2026-11-18") == (
+        datetime(2026, 10, 31, 16),
+        datetime(2026, 11, 18, 16),
     )
 
 
@@ -288,15 +295,43 @@ def test_get_transaction_cashier_ownership(monkeypatch):
 
 
 def test_get_transaction_with_items(monkeypatch):
+    transaction_row = {
+        "transaction_id": 8,
+        "processed_by_user_id": 7,
+        "total_due": Decimal("607.00"),
+        "voided_total": Decimal("249.00"),
+        "amount": Decimal("1000.00"),
+    }
     rows = iter(
         [
             {"role": "Admin", "account_status": "Active"},
-            {"transaction_id": 8, "processed_by_user_id": 7},
+            transaction_row,
         ]
     )
     monkeypatch.setattr(svc, "fetch_one", lambda *args: next(rows))
-    monkeypatch.setattr(svc, "fetch_all", lambda *args: [{"product_name": "Lechon"}])
-    assert svc.get_transaction(8, 5)["items"][0]["product_name"] == "Lechon"
+    monkeypatch.setattr(
+        svc,
+        "fetch_all",
+        lambda sql, params: (
+            [{"product_name": "Curly Fries Platter", "line_status": "Voided"}]
+            if "FROM transaction_items" in sql
+            else [{
+                "line_no": 2,
+                "requested_quantity": Decimal("1.00"),
+                "approved_amount": Decimal("249.00"),
+                "reason": "Customer requested cancellation",
+                "reviewed_by_name": "Test Admin",
+            }]
+        ),
+    )
+    result = svc.get_transaction(8, 5)
+    assert result["total_due"] == Decimal("607.00")
+    assert result["voided_total"] == Decimal("249.00")
+    assert result["amount"] == Decimal("1000.00")
+    assert result["items"][0]["product_name"] == "Curly Fries Platter"
+    assert result["items"][0]["line_status"] == "Voided"
+    assert result["void_records"][0]["requested_quantity"] == Decimal("1.00")
+    assert result["void_records"][0]["reason"] == "Customer requested cancellation"
 
 
 def test_list_transactions_cashier_filters(monkeypatch):
@@ -322,8 +357,8 @@ def test_list_transactions_cashier_filters(monkeypatch):
     assert "processed_by_user_id = %s" in sql
     assert "status = %s" in sql and "order_type = %s" in sql
     assert params == (
-        date(2026, 11, 1),
-        date(2026, 11, 19),
+        datetime(2026, 10, 31, 16),
+        datetime(2026, 11, 18, 16),
         5,
         "Completed",
         "Take-Out",
@@ -409,13 +444,26 @@ def test_kitchen_ticket(monkeypatch):
                     "product_id": 1,
                     "product_name": "Lechon",
                     "quantity": Decimal("2"),
+                    "voided_quantity": Decimal("0.5"),
                     "parent_line_no": None,
                     "is_addon": False,
                     "unit_price": Decimal("100"),
-                }
+                    "line_status": "Active",
+                },
+                {
+                    "line_no": 2,
+                    "product_id": 2,
+                    "product_name": "Curly Fries",
+                    "quantity": Decimal("1"),
+                    "parent_line_no": None,
+                    "is_addon": False,
+                    "line_status": "Voided",
+                },
             ],
         },
     )
     ticket = svc.get_kitchen_ticket(8, 5)
+    assert len(ticket["items"]) == 1
     assert ticket["items"][0]["product_name"] == "Lechon"
+    assert ticket["items"][0]["quantity"] == Decimal("1.5")
     assert "unit_price" not in ticket["items"][0]

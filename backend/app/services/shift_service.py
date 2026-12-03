@@ -1,4 +1,4 @@
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 
 from app.services.database_service import (
@@ -9,6 +9,7 @@ from app.services.database_service import (
 )
 
 MAX_MONEY = Decimal("99999999.99")
+PHILIPPINES_TIME = timezone(timedelta(hours=8), "PHT")
 _SHIFT_SALES_COUNT_SELECT = """
     (
         SELECT COUNT(t.transaction_id)
@@ -18,9 +19,39 @@ _SHIFT_SALES_COUNT_SELECT = """
         WHERE t.processed_by_user_id = s.user_id
           AND t.status = 'Completed'
           AND pm.method_name = 'Cash'
-          AND t.date_time >= s.shift_date
-          AND t.date_time < s.shift_date + INTERVAL 1 DAY
+          AND t.date_time >= DATE_SUB(s.shift_date, INTERVAL 8 HOUR)
+          AND t.date_time < DATE_ADD(s.shift_date, INTERVAL 16 HOUR)
     ) AS sales_count
+"""
+_SHIFT_CASH_SALES_SELECT = """
+    CASE
+        WHEN s.actual_cash IS NOT NULL THEN s.cash_sales
+        ELSE (
+            SELECT COALESCE(SUM(t.total_due - t.voided_total), 0)
+            FROM transactions t
+            JOIN payment_methods pm
+                ON pm.payment_method_id = t.payment_method_id
+            WHERE t.processed_by_user_id = s.user_id
+              AND t.status = 'Completed'
+              AND pm.method_name = 'Cash'
+              AND t.date_time >= DATE_SUB(s.shift_date, INTERVAL 8 HOUR)
+              AND t.date_time < DATE_ADD(s.shift_date, INTERVAL 16 HOUR)
+        )
+    END AS current_cash_sales,
+    CASE
+        WHEN s.actual_cash IS NOT NULL THEN s.expected_cash
+        ELSE s.opening_cash + (
+            SELECT COALESCE(SUM(t.total_due - t.voided_total), 0)
+            FROM transactions t
+            JOIN payment_methods pm
+                ON pm.payment_method_id = t.payment_method_id
+            WHERE t.processed_by_user_id = s.user_id
+              AND t.status = 'Completed'
+              AND pm.method_name = 'Cash'
+              AND t.date_time >= DATE_SUB(s.shift_date, INTERVAL 8 HOUR)
+              AND t.date_time < DATE_ADD(s.shift_date, INTERVAL 16 HOUR)
+        )
+    END AS current_expected_cash
 """
 
 
@@ -100,7 +131,11 @@ def open_shift(user_id, opening_cash, shift_date=None):
         "Opening cash",
     )
 
-    shift_date = _validate_date(shift_date) if shift_date is not None else date.today()
+    shift_date = (
+        _validate_date(shift_date)
+        if shift_date is not None
+        else datetime.now(PHILIPPINES_TIME).date()
+    )
 
     with db_transaction() as cursor:
         user = _validate_active_user(cursor, user_id)
@@ -254,6 +289,7 @@ def get_shift(shift_id, requester_user_id):
         SELECT
             s.*,
             {_SHIFT_SALES_COUNT_SELECT},
+            {_SHIFT_CASH_SALES_SELECT},
             u.full_name AS cashier_name
         FROM shifts s
         JOIN users u ON u.user_id = s.user_id
@@ -302,6 +338,7 @@ def list_shifts(
         SELECT
             s.*,
             {_SHIFT_SALES_COUNT_SELECT},
+            {_SHIFT_CASH_SALES_SELECT},
             u.full_name AS cashier_name
         FROM shifts s
         JOIN users u ON u.user_id = s.user_id
@@ -341,7 +378,10 @@ def get_open_shift(user_id):
     """Return the cashier's latest open shift, if any."""
     return fetch_one(
         f"""
-        SELECT s.*, {_SHIFT_SALES_COUNT_SELECT}
+        SELECT
+            s.*,
+            {_SHIFT_SALES_COUNT_SELECT},
+            {_SHIFT_CASH_SALES_SELECT}
         FROM shifts s
         WHERE s.user_id = %s
           AND s.actual_cash IS NULL

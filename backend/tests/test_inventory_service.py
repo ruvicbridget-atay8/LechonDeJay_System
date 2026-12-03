@@ -1,5 +1,5 @@
 from contextlib import contextmanager
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal
 from unittest.mock import MagicMock
 
@@ -431,6 +431,36 @@ def test_stock_movement_history_includes_sku_and_staff_name(monkeypatch):
     assert "sm.line_no" in captured["query"]
     assert "sm.expiry_date" in captured["query"]
     assert "JOIN users u" in captured["query"]
+
+
+def test_stock_movement_history_can_filter_product_type(monkeypatch):
+    from app.services import inventory_service
+
+    captured = {}
+    monkeypatch.setattr(
+        inventory_service,
+        "fetch_all",
+        lambda query, params=(): captured.update(
+            query=query, params=params
+        ) or [],
+    )
+
+    inventory_service.get_stock_movements(product_type="Raw Material")
+
+    assert "AND p.product_type = %s" in captured["query"]
+    assert captured["params"] == ("Raw Material",)
+
+
+def test_stock_movement_date_range_uses_philippines_calendar_days():
+    from app.services import inventory_service
+
+    assert inventory_service._utc_stock_movement_bounds(
+        date(2026, 11, 1),
+        date(2026, 11, 18),
+    ) == (
+        datetime(2026, 10, 31, 16),
+        datetime(2026, 11, 18, 16),
+    )
 
 
 def test_stock_batches_are_returned_oldest_first_and_can_be_filtered(monkeypatch):

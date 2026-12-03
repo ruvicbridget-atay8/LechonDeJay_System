@@ -13,6 +13,28 @@ export function escapeHTML(value) {
   }[char]));
 }
 
+export function formatPhilippinesDateTime(value) {
+  if (!value) return "—";
+
+  const timestamp =
+    value instanceof Date
+      ? value
+      : new Date(
+          typeof value === "string" &&
+            /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}/.test(value) &&
+            !/(Z|[+-]\d{2}:?\d{2})$/i.test(value)
+            ? `${value.replace(" ", "T")}Z`
+            : value,
+        );
+  if (Number.isNaN(timestamp.getTime())) return "—";
+
+  return timestamp.toLocaleString("en-PH", {
+    dateStyle: "medium",
+    timeStyle: "short",
+    timeZone: "Asia/Manila",
+  });
+}
+
 // ---------- STATUS CHIPS ----------
 export function statusChip(status) {
   const normalized = String(status ?? "").toLowerCase();

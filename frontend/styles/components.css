@@ -1240,13 +1240,37 @@
 
 .transaction-items-table {
   width: 100%;
+  min-width: 0;
+  table-layout: fixed;
   font-size: 11px;
+}
+
+.transaction-items-table th:first-child,
+.transaction-items-table td:first-child {
+  width: 44%;
+  overflow-wrap: anywhere;
+}
+
+.transaction-items-table th:nth-child(2),
+.transaction-items-table td:nth-child(2) {
+  width: 12%;
+}
+
+.transaction-items-table th:nth-child(3),
+.transaction-items-table td:nth-child(3) {
+  width: 19%;
+}
+
+.transaction-items-table th:nth-child(4),
+.transaction-items-table td:nth-child(4) {
+  width: 25%;
 }
 
 .transaction-items-table th,
 .transaction-items-table td {
   padding: 7px 6px;
   font-size: 11px;
+  overflow-wrap: anywhere;
 }
 
 .transaction-items-table small {

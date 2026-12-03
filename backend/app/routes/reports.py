@@ -1,10 +1,11 @@
-from datetime import date
+from datetime import datetime, timedelta, timezone
 from io import BytesIO
 from flask import Blueprint, jsonify, request, send_file, session
 from app.services import DatabaseError, role_required
 from app.services import report_pdf_service, report_service
 
 reports_bp = Blueprint("reports", __name__, url_prefix="/reports")
+PHILIPPINES_TIME = timezone(timedelta(hours=8), "PHT")
 
 
 def respond(data):
@@ -12,7 +13,7 @@ def respond(data):
 
 
 def date_filters():
-    today = date.today().isoformat()
+    today = datetime.now(PHILIPPINES_TIME).date().isoformat()
     return (
         request.args.get("start_date", today),
         request.args.get("end_date", today),
@@ -31,13 +32,22 @@ def _report_data(report_type, user_id, start_date=None, end_date=None):
             "payment_methods": report_service.get_payment_method_report(
                 user_id, start_date, end_date
             ),
+            "transactions": report_service.get_sales_pdf_transaction_report(
+                user_id, start_date, end_date
+            ),
         }
     if report_type == "product-performance":
         return report_service.get_product_sales_report(
             user_id, start_date, end_date
         )
     if report_type == "inventory":
-        return report_service.get_inventory_report(user_id)
+        return {
+            "products": report_service.get_inventory_pdf_stock_position(user_id),
+            "stock_movements": report_service.get_inventory_pdf_movement_history(
+                user_id, start_date, end_date
+            ),
+            "stock_batches": report_service.get_inventory_pdf_fifo_batches(user_id),
+        }
     if report_type == "staff-cash":
         return {
             "cashier_sales": report_service.get_cashier_sales_report(
@@ -174,10 +184,7 @@ def generated_report_pdf(report_type):
         return jsonify({"success": False, "message": "Report type not found."}), 404
 
     try:
-        if report_type == "inventory":
-            start_date = end_date = None
-        else:
-            start_date, end_date = date_filters()
+        start_date, end_date = date_filters()
 
         data = _report_data(
             report_type,
@@ -191,12 +198,7 @@ def generated_report_pdf(report_type):
             start_date=start_date,
             end_date=end_date,
         )
-        if start_date is None:
-            filename = f"{report_type}-report-{date.today().isoformat()}.pdf"
-        else:
-            filename = (
-                f"{report_type}-report-{start_date}-to-{end_date}.pdf"
-            )
+        filename = f"{report_type}-report-{start_date}-to-{end_date}.pdf"
         return send_file(
             BytesIO(pdf),
             mimetype="application/pdf",

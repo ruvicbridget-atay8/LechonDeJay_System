@@ -90,6 +90,7 @@ def list_stock_movements():
         movement_type=movement_type,
         start_date=parse_date(request.args.get("start_date"), "start_date"),
         end_date=parse_date(request.args.get("end_date"), "end_date"),
+        product_type=request.args.get("product_type"),
     )
     return jsonify(json_safe({"success": True, "movements": movements}))
 

@@ -89,7 +89,8 @@ def test_list_users_searches_without_returning_password_hash(monkeypatch):
     assert result == rows
     assert "password_hash" not in query["sql"]
     assert "role LIKE %s" in query["sql"]
-    assert query["params"] == ("%test%", "%test%", "%test%")
+    assert "contact_number LIKE %s" in query["sql"]
+    assert query["params"] == ("%test%", "%test%", "%test%", "%test%")
 
 
 # Checks exact role filtering. Expected: role is combined with text search using bound parameters.
@@ -108,7 +109,14 @@ def test_list_users_filters_by_role_and_search(monkeypatch):
     account_service.list_users("Alice", "Cashier")
 
     assert "role = %s" in query["sql"]
-    assert query["params"] == ("%Alice%", "%Alice%", "%Alice%", "Cashier")
+    assert "contact_number LIKE %s" in query["sql"]
+    assert query["params"] == (
+        "%Alice%",
+        "%Alice%",
+        "%Alice%",
+        "%Alice%",
+        "Cashier",
+    )
 
 
 # Checks role filter validation. Expected: unsupported roles are rejected with HTTP 400.

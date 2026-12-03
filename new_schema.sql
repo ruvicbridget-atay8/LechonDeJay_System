@@ -186,11 +186,13 @@ CREATE TABLE transaction_items (
     product_id INT NOT NULL,
     parent_line_no INT,
     quantity DECIMAL(10,2) NOT NULL,
+    voided_quantity DECIMAL(10,2) NOT NULL DEFAULT 0.00,
     unit_price DECIMAL(10,2) NOT NULL,
     line_total DECIMAL(10,2) NOT NULL,
+    voided_amount DECIMAL(10,2) NOT NULL DEFAULT 0.00,
     is_addon BOOLEAN NOT NULL DEFAULT FALSE,
 
-    -- Per-line void (one item line of an order can be voided on its own)
+    -- Partial void quantities accumulate; status changes only when fully voided.
     line_status ENUM('Active','Voided') NOT NULL DEFAULT 'Active',
     void_reason VARCHAR(255) NULL,
     voided_by_user_id INT NULL,      -- the approving Admin
@@ -228,6 +230,19 @@ CREATE TABLE transaction_items (
             AND voided_by_user_id IS NOT NULL
             AND voided_at IS NOT NULL
         )
+    ),
+
+    CONSTRAINT chk_ti_voided_quantity CHECK (
+        voided_quantity >= 0
+        AND voided_quantity <= quantity
+        AND (
+            (line_status = 'Active' AND voided_quantity < quantity)
+            OR (line_status = 'Voided' AND voided_quantity = quantity)
+        )
+    ),
+
+    CONSTRAINT chk_ti_voided_amount CHECK (
+        voided_amount >= 0 AND voided_amount <= line_total
     )
 );
 
@@ -284,10 +299,11 @@ CREATE TABLE stock_movement (
         'Count Correction'
     ) NOT NULL,
 
-    -- Sale and Void Reversal movements point to the sale line they belong to
-    -- (needed so a voided line returns stock to the same batches it came from)
+    -- Sale and Void Reversal movements point to the sale line; reversals also
+    -- retain the approval request that authorized the returned quantity.
     transaction_id INT NULL,
     line_no INT NULL,
+    approval_request_id INT NULL,
 
     -- Delivery only: expiry date of the delivered batch
     expiry_date DATE NULL,
@@ -361,12 +377,13 @@ CREATE TABLE stock_batches (
 
 -- =========================
 -- STOCK BATCH USAGE
--- Which batches each stock-out took from (so a void can put it back).
+-- Which batches each stock-out took from and how much has been restored.
 -- =========================
 CREATE TABLE stock_batch_usage (
     movement_id INT NOT NULL,
     batch_id INT NOT NULL,
     quantity DECIMAL(10,2) NOT NULL,
+    quantity_restored DECIMAL(10,2) NOT NULL DEFAULT 0.00,
 
     PRIMARY KEY (movement_id, batch_id),
 
@@ -378,7 +395,11 @@ CREATE TABLE stock_batch_usage (
         FOREIGN KEY (batch_id)
         REFERENCES stock_batches(batch_id),
 
-    CONSTRAINT chk_usage_qty CHECK (quantity > 0)
+    CONSTRAINT chk_usage_qty CHECK (
+        quantity > 0
+        AND quantity_restored >= 0
+        AND quantity_restored <= quantity
+    )
 );
 
 -- =========================
@@ -389,6 +410,8 @@ CREATE TABLE IF NOT EXISTS approval_requests (
     transaction_id INT NOT NULL,
     requested_by_user_id INT NOT NULL,
     line_no INT NULL,   -- NULL = whole order; non-NULL = the requested line item
+    requested_quantity DECIMAL(10,2) NULL,
+    approved_amount DECIMAL(10,2) NULL,
     request_type ENUM('Void','Refund') NOT NULL,
     reason VARCHAR(255) NOT NULL,
     status ENUM('Pending','Approved','Cancelled')
@@ -441,8 +464,23 @@ CREATE TABLE IF NOT EXISTS approval_requests (
             AND reviewed_by_user_id IS NOT NULL
             AND reviewed_at IS NOT NULL
         )
+    ),
+
+    CONSTRAINT chk_ar_requested_quantity CHECK (
+        requested_quantity IS NULL OR requested_quantity > 0
+    ),
+
+    CONSTRAINT chk_ar_approved_amount CHECK (
+        approved_amount IS NULL OR approved_amount >= 0
     )
 );
+
+ALTER TABLE stock_movement
+    ADD UNIQUE KEY uq_stock_void_request_line
+        (approval_request_id, transaction_id, line_no),
+    ADD CONSTRAINT fk_stock_approval_request
+        FOREIGN KEY (approval_request_id)
+        REFERENCES approval_requests(request_id);
 
 ALTER TABLE approval_requests
     DROP CHECK chk_ar_target,

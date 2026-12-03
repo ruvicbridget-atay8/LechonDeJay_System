@@ -21,6 +21,8 @@ services:
   backend:
     build:
       context: ./backend
+      additional_contexts:
+        frontend-assets: ./frontend/assets
     restart: unless-stopped
     environment:
       DB_HOST: db

@@ -92,9 +92,12 @@ def list_users(search=None, role=None):
             raise DatabaseError("Search must be text.", 400)
         search = search.strip()
         if search:
-            filters.append("(full_name LIKE %s OR username LIKE %s OR role LIKE %s)")
+            filters.append(
+                "(full_name LIKE %s OR username LIKE %s "
+                "OR contact_number LIKE %s OR role LIKE %s)"
+            )
             pattern = f"%{search}%"
-            params.extend((pattern, pattern, pattern))
+            params.extend((pattern, pattern, pattern, pattern))
 
     if role is not None:
         if not isinstance(role, str):

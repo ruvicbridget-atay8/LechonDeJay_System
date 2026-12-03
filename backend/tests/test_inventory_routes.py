@@ -259,6 +259,7 @@ def test_stock_movement_endpoints_are_admin_only_and_filter_history(monkeypatch)
     response = client.get(
         "/stock/movements?sku=MEAL-001&movement_type=adjustment"
         "&start_date=2026-11-01&end_date=2026-11-19"
+        "&product_type=Raw+Material"
     )
     assert response.status_code == 200
     assert response.get_json()["movements"][0]["date_time"] == "2026-11-19 03:00:00"
@@ -269,6 +270,7 @@ def test_stock_movement_endpoints_are_admin_only_and_filter_history(monkeypatch)
         movement_type="Adjustment",
         start_date=date(2026, 11, 1),
         end_date=date(2026, 11, 19),
+        product_type="Raw Material",
     )
 
 

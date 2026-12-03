@@ -65,6 +65,63 @@ function showInventoryNotice(title, message, type = "success") {
     .addEventListener("click", () => modal.close());
 }
 
+function showStockBatches(product) {
+  const modal = openModal({
+    title: `Stock Batches - ${product.name}`,
+    size: "large",
+    content: `
+      <p class="muted" id="stock-batches-loading">Loading stock batches...</p>
+      <div id="stock-batches-content"></div>
+    `,
+  });
+
+  api.getStockBatches(product.sku)
+    .then((batches) => {
+      modal.element.querySelector("#stock-batches-loading")?.remove();
+      const container = modal.element.querySelector("#stock-batches-content");
+      if (!container) return;
+      if (!batches.length) {
+        container.innerHTML = '<p class="muted">No stock batches found for this product.</p>';
+        return;
+      }
+      container.innerHTML = `
+        <div class="table-responsive">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Received</th>
+                <th>Expiration</th>
+                <th>Original Qty</th>
+                <th>Remaining Qty</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${batches.map((batch) => `
+                <tr>
+                  <td>${escapeHTML(batch.receivedAt
+                    ? new Date(batch.receivedAt).toLocaleString("en-PH", { dateStyle: "medium", timeStyle: "short" })
+                    : "—")}</td>
+                  <td>${escapeHTML(batch.expiryDate
+                    ? new Date(batch.expiryDate + "T00:00:00").toLocaleDateString("en-PH")
+                    : "—")}</td>
+                  <td>${escapeHTML(Number(batch.quantityReceived).toLocaleString("en-PH", { maximumFractionDigits: 3 }))}</td>
+                  <td>${escapeHTML(Number(batch.quantityRemaining).toLocaleString("en-PH", { maximumFractionDigits: 3 }))}</td>
+                </tr>
+              `).join("")}
+            </tbody>
+          </table>
+        </div>
+      `;
+    })
+    .catch((error) => {
+      const loading = modal.element.querySelector("#stock-batches-loading");
+      if (loading) {
+        loading.textContent = error.message || "Unable to load stock batches.";
+        loading.className = "alert";
+      }
+    });
+}
+
 // ---------- PRODUCT STATUS ----------
 function getProductStatus(product) {
   if (product.status === "Archived") return "Archived";
@@ -645,11 +702,27 @@ export async function renderInventory(container, user) {
     ]);
     const lowStockSkus = new Set(stockAlerts.low_stock.map((item) => item.sku));
     const expiredSkus = new Set(stockAlerts.expired.map((item) => item.sku));
+    const earliestExpiryBySku = new Map();
+    if (user?.role === "Admin") {
+      try {
+        const batches = await api.getStockBatches();
+        for (const batch of batches) {
+          if (Number(batch.quantityRemaining) <= 0 || !batch.expiryDate) continue;
+          const current = earliestExpiryBySku.get(batch.sku);
+          if (!current || batch.expiryDate < current) {
+            earliestExpiryBySku.set(batch.sku, batch.expiryDate);
+          }
+        }
+      } catch (error) {
+        console.warn("Stock batch data unavailable:", error);
+      }
+    }
 
     return products.map((product) => ({
       ...product,
       isLowStock: lowStockSkus.has(product.sku),
       isExpired: expiredSkus.has(product.sku),
+      batchExpiryDate: earliestExpiryBySku.get(product.sku) || null,
     }));
   }
 
@@ -766,13 +839,15 @@ export async function renderInventory(container, user) {
       {
         key: "expiryDate",
         label: "Expiry",
-        render: (product) =>
-          product.expiryDate
-            ? new Date(product.expiryDate + "T00:00:00").toLocaleDateString(
+        render: (product) => {
+          const expiryDate = product.batchExpiryDate || product.expiryDate;
+          return expiryDate
+            ? new Date(expiryDate + "T00:00:00").toLocaleDateString(
                 "en-PH",
                 { year: "numeric", month: "short", day: "numeric" },
               )
-            : "—",
+            : "—";
+        },
       },
 
       {
@@ -830,6 +905,17 @@ export async function renderInventory(container, user) {
               >
                 <span aria-hidden="true">&#9998;</span>
                 Edit
+              </button>
+
+              <button
+                type="button"
+                class="inventory-action-btn inventory-batches"
+                data-sku="${escapeHTML(product.sku)}"
+                aria-label="View batches for ${escapeHTML(product.name)}"
+                title="View stock batches"
+              >
+                <span aria-hidden="true">&#9679;</span>
+                Batches
               </button>
 
               <button
@@ -900,9 +986,10 @@ export async function renderInventory(container, user) {
       if (!(target instanceof Element)) return;
 
       const editButton = target.closest(".inventory-edit");
+      const batchesButton = target.closest(".inventory-batches");
       const archiveButton = target.closest(".inventory-archive");
       const restoreButton = target.closest(".inventory-restore");
-      const clickedButton = editButton || archiveButton || restoreButton;
+      const clickedButton = editButton || batchesButton || archiveButton || restoreButton;
       if (!clickedButton || clickedButton.disabled) return;
 
       const sku = clickedButton.dataset.sku;
@@ -937,6 +1024,8 @@ export async function renderInventory(container, user) {
 
         if (editButton) {
           renderProductModal(table, categories, user, product);
+        } else if (batchesButton) {
+          showStockBatches(product);
         } else {
           renderArchiveConfirmation(table, product);
         }

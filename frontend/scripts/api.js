@@ -4,9 +4,30 @@ import { saveOpenDrafts } from "./drafts.js";
 const readData = (id) =>
   JSON.parse(document.getElementById(id)?.textContent || "[]");
 
-const API_BASE_URL = "https://lechon-de-jay-system.onrender.com";
+const LOCAL_API_BASE_URL = "http://127.0.0.1:5000";
+const PRODUCTION_API_BASE_URL = "https://lechon-de-jay-system.onrender.com";
 export const INACTIVITY_LOGOUT_MESSAGE =
   "You were logged out due to inactivity.";
+
+export function getApiBaseUrl() {
+  if (typeof window !== "undefined") {
+    const configured = window.LECHON_API_BASE_URL;
+    if (typeof configured === "string" && configured.trim()) {
+      return configured.trim().replace(/\/$/, "");
+    }
+    const hostname = window.location?.hostname || "";
+    if (
+      hostname === "localhost" ||
+      hostname === "127.0.0.1" ||
+      hostname === "[::1]"
+    ) {
+      return LOCAL_API_BASE_URL;
+    }
+  }
+  return PRODUCTION_API_BASE_URL;
+}
+
+const API_BASE_URL = getApiBaseUrl();
 let memorySession = null;
 let sessionRedirecting = false;
 
@@ -517,6 +538,7 @@ export async function logStockMovement({
   movementType,
   quantity,
   reason,
+  expiryDate,
 }) {
   const data = await inventoryRequest("/stock/movements", {
     method: "POST",
@@ -526,6 +548,7 @@ export async function logStockMovement({
       movement_type: movementRequestType(movementType),
       quantity,
       reason,
+      ...(expiryDate ? { expiry_date: expiryDate } : {}),
     }),
   });
 
@@ -540,7 +563,9 @@ export async function getStockMovements(filters = {}) {
   const movementType = filters.movementType || filters.movement_type;
   const startDate = filters.startDate || filters.start_date;
   const endDate = filters.endDate || filters.end_date;
+  const productType = filters.productType || filters.product_type;
   if (filters.sku) params.set("sku", filters.sku);
+  if (productType) params.set("product_type", productType);
   if (movementType) {
     params.set("movement_type", movementRequestType(movementType));
   }
@@ -556,6 +581,29 @@ export async function getStockMovements(filters = {}) {
   }
 
   return data.movements.map(mapMovement);
+}
+
+export async function getStockBatches(sku) {
+  const params = new URLSearchParams();
+  if (sku) params.set("sku", sku);
+  const query = params.toString();
+  const data = await inventoryRequest(
+    `/stock/batches${query ? `?${query}` : ""}`,
+  );
+  if (!Array.isArray(data.batches)) {
+    throw new Error("The server returned an invalid stock batch list.");
+  }
+  return data.batches.map((batch) => ({
+    batchId: numeric(batch.batch_id),
+    productId: numeric(batch.product_id),
+    sku: batch.sku,
+    productName: batch.product_name,
+    sourceMovementId: numeric(batch.source_movement_id),
+    receivedAt: batch.received_at,
+    quantityReceived: numeric(batch.quantity_received),
+    quantityRemaining: numeric(batch.quantity_remaining),
+    expiryDate: batch.expiry_date || null,
+  }));
 }
 
 export async function getCategories() {
@@ -786,69 +834,103 @@ export async function getKitchenTicket(transactionId) {
 }
 
 // ---------- Get Transactions ----------
+const mapTransactionRecord = (record, user = {}) => {
+  const items = Array.isArray(record.items)
+    ? record.items.map((item) => ({
+        lineNo: numeric(item.line_no),
+        sku: item.sku || "",
+        name: item.product_name || item.name || "",
+        qty: Number(item.quantity ?? item.qty ?? 0),
+        voidedQty: numeric(item.voided_quantity) || 0,
+        remainingQty: Math.max(
+          0,
+          Number(item.quantity ?? item.qty ?? 0) -
+            Number(item.voided_quantity || 0),
+        ),
+        price: numeric(item.unit_price ?? item.price),
+        lineTotal: numeric(item.line_total ?? item.lineTotal),
+        voidedAmount: numeric(item.voided_amount) || 0,
+        lineStatus: item.line_status || "Active",
+        voidReason: item.void_reason || "",
+      }))
+    : null;
+  const total = numeric(record.total_due);
+  const voidedAmount = numeric(record.voided_total);
+  const amountTendered = numeric(record.amount);
+  const change =
+    record.payment_method_name === "Cash"
+      ? Math.max(0, Number(amountTendered || 0) - Number(total || 0))
+      : 0;
+
+  return {
+    transactionId: Number(record.transaction_id),
+    orderNumber: record.order_number,
+    dateTime: record.date_time,
+    staff: record.processed_by_name || user.name || "",
+    itemName: record.item_name,
+    items,
+    paymentMethod:
+      record.payment_method_name ||
+      record.payment_method ||
+      (record.payment_method_id === 1
+        ? "Cash"
+        : record.payment_method_id === 2
+          ? "GCash/E-Wallet"
+          : record.payment_method_id === 3
+            ? "Card"
+            : "—"),
+    subtotal: numeric(record.subtotal),
+    discountAmount: numeric(record.discount_amount),
+    total,
+    voidedAmount,
+    netTotal:
+      record.status === "Refunded"
+        ? 0
+        : Math.max(0, Number(total || 0) - Number(voidedAmount || 0)),
+    refundedAmount:
+      record.status === "Refunded"
+        ? Math.max(0, Number(total || 0) - Number(voidedAmount || 0))
+        : 0,
+    amountTendered,
+    change,
+    status: record.status,
+    voidRecords: Array.isArray(record.void_records)
+      ? record.void_records.map((record) => ({
+          lineNo: numeric(record.line_no),
+          requestedQuantity: numeric(record.requested_quantity),
+          voidedQuantity: numeric(record.requested_quantity),
+          approvedAmount: numeric(record.approved_amount),
+          reason: record.reason || "",
+          requestedBy: record.requested_by_name || "",
+          reviewedBy: record.reviewed_by_name || "",
+          requestedAt: record.requested_at,
+          reviewedAt: record.reviewed_at,
+        }))
+      : [],
+    orderType: record.order_type,
+    customerName: record.customer_name,
+    customerContact: record.customer_contact,
+    voidRefundReason: record.void_refund_reason,
+    approvedByUserId: record.approved_by_user_id,
+  };
+};
+
 export async function getTransactions(user) {
   const response = await inventoryRequest("/transactions");
   const records = Array.isArray(response.data) ? response.data : [];
+  return records.map((record) => mapTransactionRecord(record, user));
+}
 
-  return Promise.all(
-    records.map(async (record) => {
-      let detail = record;
-      try {
-        const detailResponse = await inventoryRequest(
-          `/transactions/${record.transaction_id}`,
-        );
-        detail = detailResponse.data || record;
-      } catch {
-        detail = record;
-      }
-
-      const items = Array.isArray(detail.items)
-        ? detail.items.map((item) => ({
-            sku: item.sku || "",
-            name: item.product_name || item.name || "",
-            qty: Number(item.quantity ?? item.qty ?? 0),
-            price: numeric(item.unit_price ?? item.price),
-            lineTotal: numeric(item.line_total ?? item.lineTotal),
-          }))
-        : [];
-      const total = numeric(detail.total_due);
-      const amountTendered = numeric(detail.amount);
-      const change =
-        detail.payment_method_name === "Cash"
-          ? Math.max(0, Number(amountTendered || 0) - Number(total || 0))
-          : 0;
-
-      return {
-        transactionId: Number(detail.transaction_id),
-        orderNumber: detail.order_number,
-        dateTime: detail.date_time,
-        staff: detail.processed_by_name || user.name,
-        itemName: detail.item_name,
-        items,
-        paymentMethod:
-          detail.payment_method_name ||
-          detail.payment_method ||
-          (detail.payment_method_id === 1
-            ? "Cash"
-            : detail.payment_method_id === 2
-              ? "GCash/E-Wallet"
-              : detail.payment_method_id === 3
-                ? "Card"
-                : "—"),
-        subtotal: numeric(detail.subtotal),
-        discountAmount: numeric(detail.discount_amount),
-        total,
-        amountTendered,
-        change,
-        status: detail.status,
-        orderType: detail.order_type,
-        customerName: detail.customer_name,
-        customerContact: detail.customer_contact,
-        voidRefundReason: detail.void_refund_reason,
-        approvedByUserId: detail.approved_by_user_id,
-      };
-    }),
-  );
+export async function getTransactionDetails(transactionId, user = {}) {
+  const id = Number(transactionId);
+  if (!Number.isInteger(id) || id < 1) {
+    throw new Error("A valid transaction ID is required.");
+  }
+  const response = await inventoryRequest(`/transactions/${id}`);
+  if (!response.data || !Array.isArray(response.data.items)) {
+    throw new Error("The server returned invalid transaction details.");
+  }
+  return mapTransactionRecord(response.data, user);
 }
 
 // ---------- Void / Refund Requests ----------
@@ -857,6 +939,8 @@ export async function requestTransactionAction({
   requestType,
   reason,
   staff,
+  lineNo,
+  requestedQuantity,
 }) {
   if (!["Void", "Refund"].includes(requestType)) {
     throw new Error("Please select Void or Refund.");
@@ -867,6 +951,20 @@ export async function requestTransactionAction({
   if (!cleanReason) {
     throw new Error("Please provide a reason for this request.");
   }
+  if (lineNo != null) {
+    const id = Number(lineNo);
+    const quantity = Number(requestedQuantity);
+    if (!Number.isInteger(id) || id < 1) {
+      throw new Error("A valid transaction line number is required.");
+    }
+    if (
+      !Number.isFinite(quantity) ||
+      quantity <= 0 ||
+      Math.abs(quantity * 100 - Math.round(quantity * 100)) > 1e-8
+    ) {
+      throw new Error("Enter a valid void quantity with up to 2 decimals.");
+    }
+  }
 
   await inventoryRequest("/approvals/requests", {
     method: "POST",
@@ -875,6 +973,12 @@ export async function requestTransactionAction({
       transaction_id: Number(transactionId),
       request_type: requestType,
       reason: cleanReason,
+      ...(requestType === "Void" && lineNo != null
+        ? { line_no: Number(lineNo) }
+        : {}),
+      ...(requestType === "Void" && lineNo != null
+        ? { requested_quantity: Number(requestedQuantity) }
+        : {}),
     }),
   });
   return { success: true };
@@ -919,61 +1023,103 @@ export async function getPendingRequests() {
   const response = await inventoryRequest("/approvals/requests?status=Pending");
   const requests = Array.isArray(response.data) ? response.data : [];
 
-  return Promise.all(
-    requests.map(async (request) => {
-      const transactionResponse = await inventoryRequest(
-        `/transactions/${request.transaction_id}`,
-      );
-      const transaction = transactionResponse.data || {};
-      const items = Array.isArray(transaction.items)
-        ? transaction.items.map((item) => ({
-            sku: item.sku || "",
-            name: item.product_name || item.name || "",
-            qty: Number(item.quantity ?? item.qty ?? 0),
-            price: numeric(item.unit_price ?? item.price),
-            lineTotal: numeric(item.line_total ?? item.lineTotal),
-          }))
-        : [];
-      const total = numeric(transaction.total_due);
-      const amountTendered = numeric(transaction.amount);
+  return requests.map((request) => {
+    let items = [];
+    if (typeof request.items === "string") {
+      try {
+        items = JSON.parse(request.items);
+      } catch {
+        items = [];
+      }
+    } else if (Array.isArray(request.items)) {
+      items = request.items;
+    }
+    const mappedItems = items.map((item) => ({
+      lineNo: numeric(item.line_no),
+      sku: item.sku || "",
+      name: item.product_name || item.name || "",
+      qty: Number(item.quantity ?? item.qty ?? 0),
+      voidedQty: numeric(item.voided_quantity) || 0,
+      remainingQty: Math.max(
+        0,
+        Number(item.quantity ?? item.qty ?? 0) -
+          Number(item.voided_quantity || 0),
+      ),
+      price: numeric(item.unit_price ?? item.price),
+      lineTotal: numeric(item.line_total ?? item.lineTotal),
+      voidedAmount: numeric(item.voided_amount) || 0,
+      lineStatus: item.line_status || "Active",
+      voidReason: item.void_reason || "",
+    }));
+    const lineNo =
+      request.line_no == null ? null : numeric(request.line_no);
+    const selectedItem =
+      lineNo == null
+        ? null
+        : mappedItems.find((item) => item.lineNo === lineNo);
+    const total = numeric(request.total_due);
+    const amountTendered = numeric(request.amount);
+    const paymentMethod = request.payment_method_name || "—";
 
-      return {
-        requestId: request.request_id,
-        transactionId: request.transaction_id,
-        orderNumber: transaction.order_number,
-        dateTime: transaction.date_time,
-        staff: transaction.processed_by_name || "",
-        itemName: transaction.item_name,
-        items,
-        paymentMethod: transaction.payment_method_name || "—",
-        subtotal: numeric(transaction.subtotal),
-        discountAmount: numeric(transaction.discount_amount),
-        total,
-        amountTendered,
-        change:
-          transaction.payment_method_name === "Cash"
-            ? Math.max(0, Number(amountTendered || 0) - Number(total || 0))
-            : 0,
-        status: "Completed",
-        requestType: request.request_type,
-        requestReason: request.reason,
-        requestStatus: "Pending",
-      };
-    }),
-  );
+    return {
+      requestId: request.request_id,
+      transactionId: request.transaction_id,
+      lineNo,
+      requestedQuantity: numeric(request.requested_quantity),
+      approvedAmount: numeric(request.approved_amount),
+      scope: request.scope || (request.line_no == null ? "Order" : "Line Item"),
+      orderNumber: request.order_number,
+      dateTime: request.date_time,
+      staff: request.processed_by_name || request.requester_name || "",
+      itemName:
+        selectedItem?.name ||
+        mappedItems.map((item) => item.name).filter(Boolean).join(", ") ||
+        request.item_name ||
+        "",
+      items: mappedItems,
+      paymentMethod,
+      subtotal: numeric(request.subtotal),
+      discountAmount: numeric(request.discount_amount),
+      total,
+      voidedAmount: numeric(request.voided_total),
+      netTotal: Math.max(
+        0,
+        total - numeric(request.voided_total),
+      ),
+      amountTendered,
+      change:
+        paymentMethod === "Cash"
+          ? Math.max(0, Number(amountTendered || 0) - Number(total || 0))
+          : 0,
+      status: "Completed",
+      requestType: request.request_type,
+      requestReason: request.reason,
+      requestStatus: "Pending",
+    };
+  });
 }
 
 // Approve a pending void or refund request.
-// Only the transaction record changes. Stock is not touched.
-export async function approveTransactionRequest(transactionId, admin) {
-  const requests = await getPendingRequests();
-  const request = requests.find(
-    (item) => String(item.transactionId) === String(transactionId),
-  );
-  if (!request) throw new Error("Pending request not found.");
-
+// Approved voids restore only the requested quantity to its original batches.
+export async function approveTransactionRequest(requestId) {
+  const id = Number(requestId);
+  if (!Number.isInteger(id) || id < 1) {
+    throw new Error("A valid approval request ID is required.");
+  }
   await inventoryRequest(
-    `/approvals/requests/${request.requestId}/approve`,
+    `/approvals/requests/${id}/approve`,
+    { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" },
+  );
+  return { success: true };
+}
+
+export async function cancelTransactionRequest(requestId) {
+  const id = Number(requestId);
+  if (!Number.isInteger(id) || id < 1) {
+    throw new Error("A valid approval request ID is required.");
+  }
+  await inventoryRequest(
+    `/approvals/requests/${id}/cancel`,
     { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" },
   );
   return { success: true };
@@ -1233,12 +1379,13 @@ const mapShift = (shift) => {
   const openingCash = numeric(shift.opening_cash);
   const actualCash =
     shift.actual_cash == null ? null : numeric(shift.actual_cash);
-  const cashSales =
-    shift.cash_sales == null ? 0 : numeric(shift.cash_sales);
+  const cashSales = numeric(
+    shift.current_cash_sales ?? shift.cash_sales ?? 0,
+  );
   const expectedCash =
-    shift.expected_cash == null
+    shift.current_expected_cash == null && shift.expected_cash == null
       ? Math.round((openingCash + cashSales) * 100) / 100
-      : numeric(shift.expected_cash);
+      : numeric(shift.current_expected_cash ?? shift.expected_cash);
   const cashDifference =
     shift.cash_difference == null
       ? actualCash == null
@@ -1322,6 +1469,58 @@ export async function getInventoryReport(startDate, endDate) {
   return data;
 }
 
+export async function downloadReportPdf(reportType, startDate, endDate) {
+  const supported = new Set([
+    "sales",
+    "product-performance",
+    "inventory",
+    "staff-cash",
+    "exceptions",
+  ]);
+  if (!supported.has(reportType)) {
+    throw new Error("Unsupported report type.");
+  }
+
+  const params = new URLSearchParams();
+  if (!startDate || !endDate) {
+    throw new Error("A reporting period is required.");
+  }
+  params.set("start_date", startDate);
+  params.set("end_date", endDate);
+  const query = params.toString();
+  const response = await fetch(
+    `${API_BASE_URL}/reports/${reportType}/pdf${query ? `?${query}` : ""}`,
+    { credentials: "include", headers: { Accept: "application/pdf" } },
+  );
+  if (response.status === 401) {
+    window.location.reload();
+  }
+  if (!response.ok) {
+    let message = `Unable to download PDF (${response.status}).`;
+    try {
+      const data = await response.json();
+      if (data.message) message = data.message;
+    } catch {}
+    throw new Error(message);
+  }
+  const blob = await response.blob();
+  if (!blob.size) throw new Error("The server returned an empty PDF.");
+
+  const disposition = response.headers.get("Content-Disposition") || "";
+  const filenameMatch = disposition.match(/filename="?([^";]+)"?/i);
+  const filename =
+    filenameMatch?.[1] ||
+    `lechon-de-jay-${reportType}-report.pdf`;
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(url);
+}
+
 export async function getExceptionsReport(startDate, endDate) {
   const data = await getReportData("exceptions", startDate, endDate);
   if (
@@ -1368,38 +1567,13 @@ export async function openShift(_user, openingCash) {
   return mapShift(response.data.shift);
 }
 
-export async function getShiftSummary(user) {
+export async function getShiftSummary(_user) {
   const response = await inventoryRequest("/shifts/current");
   const shift = mapShift(response.data);
   if (!shift) throw new Error("No shift is open.");
-
-  const transactions = await getTransactions(user);
-  const shiftTransactions = transactions.filter(
-    (transaction) =>
-      transaction.status === "Completed" &&
-      normalizeShiftDate(transaction.dateTime) === shift.shiftDate,
-  );
-  const cashTransactions = shiftTransactions.filter((transaction) => {
-    const method = String(
-      transaction.paymentMethod || transaction.payment || "",
-    )
-      .trim()
-      .toLowerCase();
-    return method === "cash" || method.includes("cash");
-  });
-  const cashSales = Math.round(
-    cashTransactions.reduce(
-      (sum, transaction) => sum + Number(transaction.total || 0),
-      0,
-    ) * 100,
-  ) / 100;
-
   return {
     ...shift,
-    salesCount: shiftTransactions.length,
-    cashOrders: cashTransactions.length,
-    cashSales,
-    expectedCash: Math.round((shift.openingCash + cashSales) * 100) / 100,
+    cashOrders: shift.salesCount,
   };
 }
 

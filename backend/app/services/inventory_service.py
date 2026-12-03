@@ -1,5 +1,5 @@
 import re
-from datetime import date, datetime
+from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 
 from app.services.database_service import (
@@ -39,6 +39,33 @@ PRODUCT_COLUMNS = """
     (p.current_stock <= p.reorder_level) AS is_low_stock,
     (p.expiry_date IS NOT NULL AND p.expiry_date < CURDATE()) AS is_expired
 """
+PHILIPPINES_TIME = timezone(timedelta(hours=8), "PHT")
+
+
+def _utc_stock_movement_bounds(start_date, end_date):
+    """Convert inclusive Philippines calendar dates to UTC query bounds."""
+    try:
+        start = date.fromisoformat(str(start_date)) if start_date is not None else None
+        end = date.fromisoformat(str(end_date)) if end_date is not None else None
+    except (TypeError, ValueError):
+        raise DatabaseError("Movement dates must use YYYY-MM-DD.", 400) from None
+
+    if start is not None and end is not None and end < start:
+        raise DatabaseError("End date cannot be before start date.", 400)
+    if end == date.max:
+        raise DatabaseError("End date is outside the supported range.", 400)
+
+    def to_utc(value):
+        return (
+            datetime.combine(value, time.min, tzinfo=PHILIPPINES_TIME)
+            .astimezone(timezone.utc)
+            .replace(tzinfo=None)
+        )
+
+    return (
+        to_utc(start) if start is not None else None,
+        to_utc(end + timedelta(days=1)) if end is not None else None,
+    )
 
 
 def positive_id(value, field):
@@ -275,6 +302,7 @@ def insert_movement(
     transaction_id=None,
     line_no=None,
     expiry_date=None,
+    approval_request_id=None,
 ):
     """
     Insert a stock movement within an existing database transaction.
@@ -290,6 +318,14 @@ def insert_movement(
     if transaction_id is not None:
         transaction_id = positive_id(transaction_id, "Transaction ID")
         line_no = positive_id(line_no, "Line number")
+    if approval_request_id is not None:
+        approval_request_id = positive_id(
+            approval_request_id, "Approval request ID"
+        )
+    if (reason == "Void Reversal") != (approval_request_id is not None):
+        raise DatabaseError(
+            "Void reversals must be linked to their approval request.", 400
+        )
     expiry_date = optional_date(expiry_date)
     if expiry_date is not None and not (
         movement_type == "Stock In" and reason == "Delivery"
@@ -307,6 +343,9 @@ def insert_movement(
     if transaction_id is not None:
         columns.extend(("transaction_id", "line_no"))
         values.extend((transaction_id, line_no))
+    if approval_request_id is not None:
+        columns.append("approval_request_id")
+        values.append(approval_request_id)
     if expiry_date is not None:
         columns.append("expiry_date")
         values.append(expiry_date)
@@ -711,8 +750,10 @@ def get_stock_movements(
     end_date=None,
     sku=None,
     movement_type=None,
+    product_type=None,
 ):
     """Retrieve stock movement history with optional filters."""
+    start_bound, end_bound = _utc_stock_movement_bounds(start_date, end_date)
     query = """
         SELECT
             sm.movement_id,
@@ -746,19 +787,25 @@ def get_stock_movements(
         query += " AND p.sku = %s"
         params.append(required_text(sku, "SKU", 30).upper())
 
+    if product_type is not None:
+        if product_type not in {"Finished Good", "Raw Material"}:
+            raise DatabaseError("Invalid product type.", 400)
+        query += " AND p.product_type = %s"
+        params.append(product_type)
+
     if movement_type is not None:
         if movement_type not in {"Stock In", "Stock Out", "Adjustment"}:
             raise DatabaseError("Invalid movement type.", 400)
         query += " AND sm.movement_type = %s"
         params.append(movement_type)
 
-    if start_date is not None:
+    if start_bound is not None:
         query += " AND sm.date_time >= %s"
-        params.append(start_date)
+        params.append(start_bound)
 
-    if end_date is not None:
-        query += " AND sm.date_time < " "DATE_ADD(%s, INTERVAL 1 DAY)"
-        params.append(end_date)
+    if end_bound is not None:
+        query += " AND sm.date_time < %s"
+        params.append(end_bound)
 
     query += " ORDER BY sm.date_time DESC, sm.movement_id DESC"
 

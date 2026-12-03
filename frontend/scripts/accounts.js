@@ -128,7 +128,7 @@ export function renderAccounts(container, currentUser) {
           type="search"
           id="account-search"
           class="input accounts-search"
-          placeholder="Search by name, username, or role..."
+          placeholder="Search by name, username, contact number, or role..."
           aria-label="Search accounts"
         />
       </div>

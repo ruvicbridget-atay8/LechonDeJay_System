@@ -17,18 +17,15 @@
 --
 --   4. VOID (whole order or per item line). The cashier can request either
 --      scope. The Admin approves or rejects the request. A whole-order approval
---      voids all active line items, while an item approval voids only that item.
---      The backend updates each transaction_items row (NOT transactions):
---        UPDATE transaction_items
---        SET line_status = 'Voided', void_reason = '...', voided_by_user_id = <Admin id>
---        WHERE transaction_id = ? AND line_no = ?;
+--      voids all remaining quantities, while an item approval voids only the
+--      requested quantity. A line stays Active until its full quantity is voided.
 --      - Add-ons: void the add-on line items first, then their main line item
 --        (or void an add-on alone). A main line item cannot be voided while
 --        its add-ons are still Active.
---      - The backend inserts a 'Stock In' / 'Void Reversal' movement for every
---        voided item line (in the same database transaction).
---      - transactions.voided_total is kept by the trigger. When the last
---        Active item line is voided, the order becomes 'Voided' automatically.
+--      - The backend records the approved void quantity and amount, then inserts
+--        a linked 'Stock In' / 'Void Reversal' movement in the same transaction.
+--      - transactions.voided_total is kept by the trigger. The order becomes
+--        'Voided' only when every line's full quantity has been voided.
 --        Do not set transactions.status = 'Voided' directly.
 --      - Refund stays whole-order (status = 'Refunded').
 --
@@ -38,9 +35,9 @@
 --        - Delivery: optional expiry_date on the movement (the batch expiry).
 --        - Sale: set transaction_id and line_no (one Sale per line, quantity =
 --          line quantity).
---        - Void Reversal: set transaction_id and line_no of the VOIDED line.
---          Void the line first, then insert the reversal. Stock goes back to
---          the same batches the sale took it from.
+--        - Void Reversal: set transaction_id, line_no, and approval_request_id.
+--          The approved quantity is restored to the original batches in reverse
+--          FIFO-consumption order, allowing safe partial restorations.
 --      Never write to stock_batches or stock_batch_usage directly.
 --
 -- Error messages come from SIGNAL SQLSTATE '45000'. The backend can catch
@@ -560,16 +557,9 @@ BEGIN
     SET NEW.line_total = ROUND(NEW.quantity * NEW.unit_price, 2);
 END$$
 
-DROP TRIGGER IF EXISTS trg_transaction_items_block_update$$
 DROP TRIGGER IF EXISTS trg_transaction_items_before_update$$
--- Saved lines never change, with ONE exception: an Active line can be voided
--- (void per item line). Everything else on the line stays fixed.
---   * a Voided line is locked
---   * the only allowed change is line_status Active -> Voided, with a reason
---     and an approving Admin who has an Active account
---   * the transaction must still be Completed
---   * a main line cannot be voided while its add-ons are still Active
---   * voided_at is set by the database
+-- Only an approved void may increase the cumulative void quantity and amount.
+-- A line stays Active until its entire original quantity has been voided.
 CREATE TRIGGER trg_transaction_items_before_update
 BEFORE UPDATE ON transaction_items
 FOR EACH ROW
@@ -578,11 +568,6 @@ BEGIN
     DECLARE v_approver_role   VARCHAR(20) DEFAULT NULL;
     DECLARE v_approver_status VARCHAR(20) DEFAULT NULL;
     DECLARE v_active_addons   INT DEFAULT 0;
-
-    IF OLD.line_status <> 'Active' THEN
-        SIGNAL SQLSTATE '45000'
-            SET MESSAGE_TEXT = 'This line item is already voided and locked.';
-    END IF;
 
     IF NEW.transaction_id <> OLD.transaction_id
        OR NEW.line_no <> OLD.line_no
@@ -596,70 +581,123 @@ BEGIN
             SET MESSAGE_TEXT = 'Transaction line items cannot be edited after they are saved. They can only be voided.';
     END IF;
 
-    IF NEW.line_status <> 'Voided' THEN
-        SIGNAL SQLSTATE '45000'
-            SET MESSAGE_TEXT = 'A saved line item can only be changed by voiding it.';
+    IF COALESCE(@lc_migration_backfill, 0) = 1 THEN
+        IF NOT (NEW.line_status <=> OLD.line_status)
+           OR NOT (NEW.void_reason <=> OLD.void_reason)
+           OR NOT (NEW.voided_by_user_id <=> OLD.voided_by_user_id)
+           OR NOT (NEW.voided_at <=> OLD.voided_at)
+           OR NEW.voided_quantity < 0
+           OR NEW.voided_quantity > NEW.quantity
+           OR NEW.voided_amount < 0
+           OR NEW.voided_amount > NEW.line_total
+           OR (NEW.line_status = 'Voided'
+               AND NEW.voided_quantity <> NEW.quantity)
+           OR (NEW.line_status = 'Active'
+               AND NEW.voided_quantity >= NEW.quantity) THEN
+            SIGNAL SQLSTATE '45000'
+                SET MESSAGE_TEXT = 'Invalid historical void data backfill.';
+        END IF;
+    ELSE
+        IF OLD.line_status <> 'Active' THEN
+            SIGNAL SQLSTATE '45000'
+                SET MESSAGE_TEXT = 'This line item is already voided and locked.';
+        END IF;
+
+        IF COALESCE(@lc_line_void, 0) <> 1
+           OR NEW.voided_quantity <= OLD.voided_quantity
+           OR NEW.voided_quantity > NEW.quantity
+           OR NEW.voided_amount < OLD.voided_amount
+           OR NEW.voided_amount > NEW.line_total
+           OR NOT (NEW.voided_amount - OLD.voided_amount <=> @lc_void_amount) THEN
+            SIGNAL SQLSTATE '45000'
+                SET MESSAGE_TEXT = 'Line-item void quantities and amounts are set only by an approved request.';
+        END IF;
+
+        IF (NEW.line_status = 'Voided' AND NEW.voided_quantity <> NEW.quantity)
+           OR (NEW.line_status = 'Active' AND NEW.voided_quantity >= NEW.quantity) THEN
+            SIGNAL SQLSTATE '45000'
+                SET MESSAGE_TEXT = 'A line is marked Voided only after its full quantity is voided.';
+        END IF;
+
+        IF NEW.line_status = 'Active' THEN
+            IF NEW.void_reason IS NOT NULL
+               OR NEW.voided_by_user_id IS NOT NULL
+               OR NEW.voided_at IS NOT NULL THEN
+                SIGNAL SQLSTATE '45000'
+                    SET MESSAGE_TEXT = 'Partial void details are recorded in the approval request.';
+            END IF;
+        ELSEIF NEW.line_status <> 'Voided' THEN
+            SIGNAL SQLSTATE '45000'
+                SET MESSAGE_TEXT = 'Invalid transaction line status.';
+        END IF;
+
+        SELECT status INTO v_txn_status
+        FROM transactions
+        WHERE transaction_id = OLD.transaction_id;
+
+        IF v_txn_status IS NULL OR v_txn_status <> 'Completed' THEN
+            SIGNAL SQLSTATE '45000'
+                SET MESSAGE_TEXT = 'Line items can only be voided on a Completed transaction.';
+        END IF;
+
+        IF NEW.line_status = 'Voided' THEN
+            IF NEW.void_reason IS NULL OR TRIM(NEW.void_reason) = '' THEN
+                SIGNAL SQLSTATE '45000'
+                    SET MESSAGE_TEXT = 'A reason is required to void a line item.';
+            END IF;
+
+            IF NEW.voided_by_user_id IS NULL THEN
+                SIGNAL SQLSTATE '45000'
+                    SET MESSAGE_TEXT = 'An approving Admin is required to void a line item.';
+            END IF;
+
+            SELECT role, account_status INTO v_approver_role, v_approver_status
+            FROM users
+            WHERE user_id = NEW.voided_by_user_id;
+
+            IF v_approver_role IS NULL
+               OR v_approver_role <> 'Admin'
+               OR v_approver_status <> 'Active' THEN
+                SIGNAL SQLSTATE '45000'
+                    SET MESSAGE_TEXT = 'The approver must be an Active Admin.';
+            END IF;
+        ELSE
+            IF NEW.void_reason IS NOT NULL
+               OR NEW.voided_by_user_id IS NOT NULL THEN
+                SIGNAL SQLSTATE '45000'
+                    SET MESSAGE_TEXT = 'Partial void details are recorded in the approval request.';
+            END IF;
+        END IF;
+
+        SELECT COUNT(*) INTO v_active_addons
+        FROM transaction_items
+        WHERE transaction_id = OLD.transaction_id
+          AND parent_line_no = OLD.line_no
+          AND line_status = 'Active';
+
+        IF v_active_addons > 0 THEN
+            SIGNAL SQLSTATE '45000'
+                SET MESSAGE_TEXT = 'Void the add-on line items first, then the main line item.';
+        END IF;
+
+        SET NEW.voided_at = IF(NEW.line_status = 'Voided', NOW(), NULL);
     END IF;
 
-    SELECT status INTO v_txn_status
-    FROM transactions
-    WHERE transaction_id = OLD.transaction_id;
-
-    IF v_txn_status IS NULL OR v_txn_status <> 'Completed' THEN
+    IF COALESCE(@lc_migration_backfill, 0) <> 1
+       AND NEW.line_status <> 'Active'
+       AND NEW.line_status <> 'Voided' THEN
         SIGNAL SQLSTATE '45000'
-            SET MESSAGE_TEXT = 'Line items can only be voided on a Completed transaction.';
+            SET MESSAGE_TEXT = 'Invalid transaction line status.';
     END IF;
-
-    IF NEW.void_reason IS NULL OR TRIM(NEW.void_reason) = '' THEN
-        SIGNAL SQLSTATE '45000'
-            SET MESSAGE_TEXT = 'A reason is required to void a line item.';
-    END IF;
-
-    IF NEW.voided_by_user_id IS NULL THEN
-        SIGNAL SQLSTATE '45000'
-            SET MESSAGE_TEXT = 'An approving Admin is required to void a line item.';
-    END IF;
-
-    SELECT role, account_status INTO v_approver_role, v_approver_status
-    FROM users
-    WHERE user_id = NEW.voided_by_user_id;
-
-    IF v_approver_role IS NULL
-       OR v_approver_role <> 'Admin'
-       OR v_approver_status <> 'Active' THEN
-        SIGNAL SQLSTATE '45000'
-            SET MESSAGE_TEXT = 'The approver must be an Active Admin.';
-    END IF;
-
-    SELECT COUNT(*) INTO v_active_addons
-    FROM transaction_items
-    WHERE transaction_id = OLD.transaction_id
-      AND parent_line_no = OLD.line_no
-      AND line_status = 'Active';
-
-    IF v_active_addons > 0 THEN
-        SIGNAL SQLSTATE '45000'
-            SET MESSAGE_TEXT = 'Void the add-on line items first, then the main line item.';
-    END IF;
-
-    SET NEW.voided_at = NOW();
 END$$
 
 DROP TRIGGER IF EXISTS trg_transaction_items_after_update$$
--- After a line is voided, updates the order:
---   * adds the line's net amount (line total minus its share of the discount)
---     to transactions.voided_total
---   * when the last Active line is voided, the whole transaction becomes
---     Voided (voided_total = total_due), using that line's reason and approver
--- The @lc_line_void flag lets the transactions trigger accept these changes.
--- The backend still records the 'Void Reversal' stock movement for the line.
+-- Adds the approved amount to the transaction. The transaction becomes
+-- Voided only after every line has had its full quantity voided.
 CREATE TRIGGER trg_transaction_items_after_update
 AFTER UPDATE ON transaction_items
 FOR EACH ROW
 BEGIN
-    DECLARE v_subtotal    DECIMAL(10,2) DEFAULT 0.00;
-    DECLARE v_discount    DECIMAL(10,2) DEFAULT 0.00;
-    DECLARE v_line_net    DECIMAL(10,2) DEFAULT 0.00;
     DECLARE v_active_left INT DEFAULT 0;
 
     DECLARE EXIT HANDLER FOR SQLEXCEPTION
@@ -668,15 +706,8 @@ BEGIN
         RESIGNAL;
     END;
 
-    IF OLD.line_status = 'Active' AND NEW.line_status = 'Voided' THEN
-        SELECT subtotal, discount_amount INTO v_subtotal, v_discount
-        FROM transactions
-        WHERE transaction_id = NEW.transaction_id;
-
-        IF v_subtotal > 0 THEN
-            SET v_line_net = ROUND(NEW.line_total - (NEW.line_total * v_discount / v_subtotal), 2);
-        END IF;
-
+    IF COALESCE(@lc_migration_backfill, 0) <> 1
+       AND NEW.voided_quantity > OLD.voided_quantity THEN
         SELECT COUNT(*) INTO v_active_left
         FROM transaction_items
         WHERE transaction_id = NEW.transaction_id
@@ -693,7 +724,7 @@ BEGIN
             WHERE transaction_id = NEW.transaction_id;
         ELSE
             UPDATE transactions
-            SET voided_total = LEAST(total_due, voided_total + v_line_net)
+            SET voided_total = LEAST(total_due, voided_total + @lc_void_amount)
             WHERE transaction_id = NEW.transaction_id;
         END IF;
 
@@ -724,8 +755,16 @@ BEGIN
     DECLARE v_user_status  VARCHAR(20)   DEFAULT NULL;
     DECLARE v_line_product INT           DEFAULT NULL;
     DECLARE v_line_qty     DECIMAL(10,2) DEFAULT NULL;
+    DECLARE v_line_voided  DECIMAL(10,2) DEFAULT NULL;
     DECLARE v_line_status  VARCHAR(20)   DEFAULT NULL;
     DECLARE v_count        INT           DEFAULT 0;
+    DECLARE v_already_restored DECIMAL(10,2) DEFAULT 0.00;
+    DECLARE v_already_reversed DECIMAL(10,2) DEFAULT 0.00;
+    DECLARE v_request_type VARCHAR(20) DEFAULT NULL;
+    DECLARE v_request_status VARCHAR(20) DEFAULT NULL;
+    DECLARE v_request_line INT DEFAULT NULL;
+    DECLARE v_request_quantity DECIMAL(10,2) DEFAULT NULL;
+    DECLARE v_sale_movement INT DEFAULT NULL;
 
     SELECT account_status INTO v_user_status
     FROM users
@@ -772,8 +811,8 @@ BEGIN
                 SET MESSAGE_TEXT = 'Sale and Void Reversal movements must name the transaction and line item.';
         END IF;
 
-        SELECT product_id, quantity, line_status
-          INTO v_line_product, v_line_qty, v_line_status
+        SELECT product_id, quantity, voided_quantity, line_status
+          INTO v_line_product, v_line_qty, v_line_voided, v_line_status
         FROM transaction_items
         WHERE transaction_id = NEW.transaction_id
           AND line_no = NEW.line_no;
@@ -788,31 +827,13 @@ BEGIN
                 SET MESSAGE_TEXT = 'The product does not match the transaction line item.';
         END IF;
 
-        IF NEW.quantity <> v_line_qty THEN
-            SIGNAL SQLSTATE '45000'
-                SET MESSAGE_TEXT = 'Quantity must equal the quantity of the transaction line item.';
-        END IF;
-
-        SELECT COUNT(*) INTO v_count
-        FROM stock_movement
-        WHERE transaction_id = NEW.transaction_id
-          AND line_no = NEW.line_no
-          AND reason = NEW.reason;
-
-        IF v_count > 0 THEN
-            SIGNAL SQLSTATE '45000'
-                SET MESSAGE_TEXT = 'This line item already has a movement of this kind.';
-        END IF;
-
-        IF NEW.reason = 'Sale' AND v_line_status <> 'Active' THEN
-            SIGNAL SQLSTATE '45000'
-                SET MESSAGE_TEXT = 'Cannot record a sale for a voided line item.';
-        END IF;
-
-        IF NEW.reason = 'Void Reversal' THEN
-            IF v_line_status <> 'Voided' THEN
+        IF NEW.reason = 'Sale' THEN
+            IF NEW.approval_request_id IS NOT NULL
+               OR NEW.quantity <> v_line_qty
+               OR v_line_status <> 'Active'
+               OR v_line_voided <> 0 THEN
                 SIGNAL SQLSTATE '45000'
-                    SET MESSAGE_TEXT = 'Void the line item first, then return its stock.';
+                    SET MESSAGE_TEXT = 'Cannot record a sale for a voided line item.';
             END IF;
 
             SELECT COUNT(*) INTO v_count
@@ -821,13 +842,67 @@ BEGIN
               AND line_no = NEW.line_no
               AND reason = 'Sale';
 
-            IF v_count = 0 THEN
+            IF v_count > 0 THEN
+                SIGNAL SQLSTATE '45000'
+                    SET MESSAGE_TEXT = 'This line item already has a movement of this kind.';
+            END IF;
+        ELSE
+            IF NEW.approval_request_id IS NULL THEN
+                SIGNAL SQLSTATE '45000'
+                    SET MESSAGE_TEXT = 'A void reversal must reference its approved request.';
+            END IF;
+
+            SELECT request_type, status, line_no, requested_quantity
+              INTO v_request_type, v_request_status, v_request_line,
+                   v_request_quantity
+            FROM approval_requests
+            WHERE request_id = NEW.approval_request_id
+              AND transaction_id = NEW.transaction_id;
+
+            IF v_request_type IS NULL
+               OR v_request_type <> 'Void'
+               OR v_request_status <> 'Pending'
+               OR (v_request_line IS NOT NULL AND v_request_line <> NEW.line_no)
+               OR (v_request_line IS NOT NULL
+                   AND v_request_quantity <> NEW.quantity) THEN
+                SIGNAL SQLSTATE '45000'
+                    SET MESSAGE_TEXT = 'Void reversal must match a pending void approval.';
+            END IF;
+
+            SELECT movement_id INTO v_sale_movement
+            FROM stock_movement
+            WHERE transaction_id = NEW.transaction_id
+              AND line_no = NEW.line_no
+              AND reason = 'Sale'
+            LIMIT 1;
+
+            IF v_sale_movement IS NULL THEN
                 SIGNAL SQLSTATE '45000'
                     SET MESSAGE_TEXT = 'No sale movement found for this line item.';
             END IF;
+
+            SELECT COALESCE(SUM(quantity_restored), 0)
+              INTO v_already_restored
+            FROM stock_batch_usage
+            WHERE movement_id = v_sale_movement;
+
+            SELECT COALESCE(SUM(quantity), 0)
+              INTO v_already_reversed
+            FROM stock_movement
+            WHERE transaction_id = NEW.transaction_id
+              AND line_no = NEW.line_no
+              AND reason = 'Void Reversal';
+
+            IF NEW.quantity <> v_line_voided - v_already_reversed
+               OR NEW.quantity > v_line_qty - v_already_restored THEN
+                SIGNAL SQLSTATE '45000'
+                    SET MESSAGE_TEXT = 'Void reversal quantity exceeds the approved unreturned quantity.';
+            END IF;
         END IF;
     ELSE
-        IF NEW.transaction_id IS NOT NULL OR NEW.line_no IS NOT NULL THEN
+        IF NEW.transaction_id IS NOT NULL
+           OR NEW.line_no IS NOT NULL
+           OR NEW.approval_request_id IS NOT NULL THEN
             SIGNAL SQLSTATE '45000'
                 SET MESSAGE_TEXT = 'Only Sale and Void Reversal movements link to a transaction line item.';
         END IF;
@@ -859,7 +934,6 @@ BEGIN
     DECLARE v_remaining  DECIMAL(10,2) DEFAULT NULL;
     DECLARE v_use_qty    DECIMAL(10,2) DEFAULT NULL;
     DECLARE v_batch_id   INT DEFAULT NULL;
-    DECLARE v_last_batch INT DEFAULT 0;
     DECLARE v_sale_mv    INT DEFAULT NULL;
 
     DECLARE EXIT HANDLER FOR SQLEXCEPTION
@@ -896,25 +970,41 @@ BEGIN
           AND reason = 'Sale'
         LIMIT 1;
 
+        SET v_left = NEW.quantity;
+
         restore_loop: LOOP
             SET v_batch_id = NULL;
 
-            SELECT batch_id, quantity INTO v_batch_id, v_use_qty
-            FROM stock_batch_usage
-            WHERE movement_id = v_sale_mv
-              AND batch_id > v_last_batch
-            ORDER BY batch_id
+            SELECT sbu.batch_id,
+                   sbu.quantity - sbu.quantity_restored
+              INTO v_batch_id, v_use_qty
+            FROM stock_batch_usage sbu
+            JOIN stock_batches sb ON sb.batch_id = sbu.batch_id
+            WHERE sbu.movement_id = v_sale_mv
+              AND sbu.quantity_restored < sbu.quantity
+            ORDER BY sb.received_at DESC, sb.batch_id DESC
             LIMIT 1;
 
             IF v_batch_id IS NULL THEN
-                LEAVE restore_loop;
+                SIGNAL SQLSTATE '45000'
+                    SET MESSAGE_TEXT = 'No unreturned batch usage remains for this void quantity.';
             END IF;
 
+            SET v_take = LEAST(v_left, v_use_qty);
+
             UPDATE stock_batches
-            SET quantity_remaining = quantity_remaining + v_use_qty
+            SET quantity_remaining = quantity_remaining + v_take
             WHERE batch_id = v_batch_id;
 
-            SET v_last_batch = v_batch_id;
+            UPDATE stock_batch_usage
+            SET quantity_restored = quantity_restored + v_take
+            WHERE movement_id = v_sale_mv
+              AND batch_id = v_batch_id;
+
+            SET v_left = v_left - v_take;
+            IF v_left <= 0 THEN
+                LEAVE restore_loop;
+            END IF;
         END LOOP;
 
     ELSE
@@ -963,8 +1053,20 @@ CREATE TRIGGER trg_stock_movement_block_update
 BEFORE UPDATE ON stock_movement
 FOR EACH ROW
 BEGIN
-    SIGNAL SQLSTATE '45000'
-        SET MESSAGE_TEXT = 'Stock movements cannot be edited. Add an Adjustment instead.';
+    IF COALESCE(@lc_migration_backfill, 0) <> 1
+       OR NEW.movement_id <> OLD.movement_id
+       OR NEW.product_id <> OLD.product_id
+       OR NEW.user_id <> OLD.user_id
+       OR NEW.movement_type <> OLD.movement_type
+       OR NEW.quantity <> OLD.quantity
+       OR NEW.date_time <> OLD.date_time
+       OR NEW.reason <> OLD.reason
+       OR NOT (NEW.transaction_id <=> OLD.transaction_id)
+       OR NOT (NEW.line_no <=> OLD.line_no)
+       OR NOT (NEW.expiry_date <=> OLD.expiry_date) THEN
+        SIGNAL SQLSTATE '45000'
+            SET MESSAGE_TEXT = 'Stock movements cannot be edited. Add an Adjustment instead.';
+    END IF;
 END$$
 
 
@@ -1057,8 +1159,18 @@ CREATE TRIGGER trg_stock_batch_usage_block_update
 BEFORE UPDATE ON stock_batch_usage
 FOR EACH ROW
 BEGIN
-    SIGNAL SQLSTATE '45000'
-        SET MESSAGE_TEXT = 'Batch usage records cannot be edited.';
+    IF (COALESCE(@lc_migration_backfill, 0) <> 1
+        AND COALESCE(@lc_stock_op, 0) <> 1)
+       OR NEW.movement_id <> OLD.movement_id
+       OR NEW.batch_id <> OLD.batch_id
+       OR NEW.quantity <> OLD.quantity
+       OR NEW.quantity_restored < OLD.quantity_restored
+       OR NEW.quantity_restored > NEW.quantity
+       OR (COALESCE(@lc_migration_backfill, 0) <> 1
+           AND NEW.quantity_restored <= OLD.quantity_restored) THEN
+        SIGNAL SQLSTATE '45000'
+            SET MESSAGE_TEXT = 'Batch usage may only record a valid stock restoration.';
+    END IF;
 END$$
 
 DROP TRIGGER IF EXISTS trg_stock_batch_usage_block_delete$$
@@ -1147,8 +1259,8 @@ BEGIN
     WHERE t.processed_by_user_id = OLD.user_id
       AND t.status = 'Completed'
       AND pm.method_name = 'Cash'
-      AND t.date_time >= OLD.shift_date
-      AND t.date_time <  OLD.shift_date + INTERVAL 1 DAY;
+      AND t.date_time >= DATE_SUB(OLD.shift_date, INTERVAL 8 HOUR)
+      AND t.date_time <  DATE_ADD(OLD.shift_date, INTERVAL 16 HOUR);
 
     SET NEW.cash_sales      = v_cash_sales;
     SET NEW.expected_cash   = OLD.opening_cash + v_cash_sales;

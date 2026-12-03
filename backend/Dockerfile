@@ -12,6 +12,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY --chown=app:app app ./app
 COPY --chown=app:app config.py run.py ./
+COPY --chown=app:app --from=frontend-assets logo.png ./frontend/assets/logo.png
 
 USER app
 

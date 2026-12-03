@@ -1,5 +1,6 @@
 import sys
 from pathlib import Path
+from decimal import Decimal
 from unittest.mock import patch
 
 import pytest
@@ -88,6 +89,7 @@ def test_cashier_submits_a_line_void_request(client):
     payload = {
         "transaction_id": 11,
         "line_no": 3,
+        "requested_quantity": 1,
         "request_type": "Void",
         "reason": "Customer cancelled item",
     }
@@ -100,7 +102,8 @@ def test_cashier_submits_a_line_void_request(client):
     assert response.status_code == 201
     assert response.json["data"]["line_no"] == 3
     service.assert_called_once_with(
-        11, 2, "Void", "Customer cancelled item", line_no=3
+        11, 2, "Void", "Customer cancelled item", line_no=3,
+        requested_quantity=1,
     )
 
 
@@ -134,7 +137,11 @@ def test_cashier_line_item_void_request_is_scoped_to_that_item(monkeypatch):
         rows=[
             {"role": "Cashier", "account_status": "Active"},
             {"status": "Completed", "processed_by_user_id": 2},
-            {"line_status": "Active"},
+            {
+                "line_status": "Active",
+                "quantity": "3.00",
+                "voided_quantity": "0.00",
+            },
             None,
         ]
     )
@@ -152,6 +159,126 @@ def test_cashier_line_item_void_request_is_scoped_to_that_item(monkeypatch):
         if query.lstrip().startswith("INSERT INTO approval_requests")
     )
     assert insert[2] == 4
+    assert insert[3] == Decimal("3.00")
+
+
+def test_cashier_can_request_a_partial_line_quantity(monkeypatch):
+    cursor = FakeCursor(
+        rows=[
+            {"role": "Cashier", "account_status": "Active"},
+            {"status": "Completed", "processed_by_user_id": 2},
+            {
+                "line_status": "Active",
+                "quantity": "3.00",
+                "voided_quantity": "0.50",
+            },
+            None,
+        ]
+    )
+    use_cursor(monkeypatch, cursor)
+
+    result = approval_service.create_request(
+        11,
+        2,
+        "Void",
+        "Remove one portion",
+        line_no=4,
+        requested_quantity="1.25",
+    )
+
+    insert = next(
+        params
+        for query, params in cursor.executed
+        if query.lstrip().startswith("INSERT INTO approval_requests")
+    )
+    assert result["requested_quantity"] == "1.25"
+    assert insert[3] == Decimal("1.25")
+
+
+def test_cashier_cannot_request_more_than_the_remaining_quantity(monkeypatch):
+    cursor = FakeCursor(
+        rows=[
+            {"role": "Cashier", "account_status": "Active"},
+            {"status": "Completed", "processed_by_user_id": 2},
+            {
+                "line_status": "Active",
+                "quantity": "2.00",
+                "voided_quantity": "0.50",
+            },
+        ]
+    )
+    use_cursor(monkeypatch, cursor)
+
+    with pytest.raises(ApprovalError, match="exceeds the quantity remaining") as error:
+        approval_service.create_request(
+            11,
+            2,
+            "Void",
+            "Remove too much",
+            line_no=4,
+            requested_quantity="2.00",
+        )
+
+    assert error.value.status == 409
+    assert not any(
+        query.lstrip().startswith("INSERT INTO approval_requests")
+        for query, _ in cursor.executed
+    )
+
+
+def test_cashier_cannot_duplicate_a_pending_line_void_request(monkeypatch):
+    cursor = FakeCursor(
+        rows=[
+            {"role": "Cashier", "account_status": "Active"},
+            {"status": "Completed", "processed_by_user_id": 2},
+            {
+                "line_status": "Active",
+                "quantity": "3.00",
+                "voided_quantity": "0.00",
+            },
+            {"request_id": 6},
+        ]
+    )
+    use_cursor(monkeypatch, cursor)
+
+    with pytest.raises(ApprovalError, match="already pending") as error:
+        approval_service.create_request(
+            11, 2, "Void", "Remove side", line_no=4
+        )
+
+    assert error.value.status == 409
+    duplicate_check = next(
+        (query, params)
+        for query, params in cursor.executed
+        if "AND (line_no IS NULL OR line_no=%s)" in query
+    )
+    assert duplicate_check[1] == (11, 4)
+    assert not any(
+        query.lstrip().startswith("INSERT INTO approval_requests")
+        for query, _ in cursor.executed
+    )
+
+
+def test_cashier_cannot_request_an_already_voided_line(monkeypatch):
+    cursor = FakeCursor(
+        rows=[
+            {"role": "Cashier", "account_status": "Active"},
+            {"status": "Completed", "processed_by_user_id": 2},
+            {"line_status": "Voided"},
+        ]
+    )
+    use_cursor(monkeypatch, cursor)
+
+    with pytest.raises(ApprovalError, match="Only Active line items") as error:
+        approval_service.create_request(
+            11, 2, "Void", "Remove side", line_no=4
+        )
+
+    assert error.value.status == 409
+    assert not any(
+        query.lstrip().startswith("INSERT INTO approval_requests")
+        for query, _ in cursor.executed
+    )
 
 
 def test_cashier_refund_request_remains_transaction_scoped(monkeypatch):
@@ -175,12 +302,45 @@ def test_cashier_refund_request_remains_transaction_scoped(monkeypatch):
     assert insert[2] is None
 
 
+def test_admin_pending_request_list_includes_selected_line_context(monkeypatch):
+    cursor = FakeCursor(
+        rows=[{"role": "Admin", "account_status": "Active"}],
+        all_rows=[[
+            {
+                "request_id": 52,
+                "transaction_id": 11,
+                "line_no": 3,
+                "product_name": "Curly Fries Platter",
+                "quantity": "1.00",
+                "voided_total": "0.00",
+            }
+        ]],
+    )
+    use_cursor(monkeypatch, cursor)
+
+    requests = approval_service.list_requests(1, "Pending")
+
+    assert requests[0]["product_name"] == "Curly Fries Platter"
+    assert requests[0]["line_no"] == 3
+    query = cursor.executed[1][0]
+    assert "t.voided_total" in query
+    assert "line_item.line_status" in query
+    assert "line_item.void_reason" in query
+    assert "ar.requested_quantity" in query
+
+
 def test_admin_approval_voids_and_reverses_only_the_requested_line_item(monkeypatch):
     cursor = FakeCursor(
         rows=[
             {"role": "Admin", "account_status": "Active"},
             {"transaction_id": 11},
-            {"status": "Completed"},
+            {
+                "status": "Completed",
+                "total_due": "546.30",
+                "subtotal": "607.00",
+                "discount_amount": "60.70",
+                "voided_total": "0.00",
+            },
             {
                 "request_id": 52,
                 "transaction_id": 11,
@@ -188,13 +348,23 @@ def test_admin_approval_voids_and_reverses_only_the_requested_line_item(monkeypa
                 "request_type": "Void",
                 "reason": "Customer cancelled item",
                 "status": "Pending",
+                "requested_quantity": "1.00",
             },
             {
                 "product_id": 15,
                 "quantity": "2.00",
+                "voided_quantity": "0.00",
+                "voided_amount": "0.00",
+                "line_total": "358.00",
                 "line_status": "Active",
             },
             {"active_addons": 0},
+            {
+                "subtotal": "607.00",
+                "discount_amount": "60.70",
+                "total_due": "546.30",
+                "voided_total": "0.00",
+            },
         ]
     )
     movements = []
@@ -213,21 +383,34 @@ def test_admin_approval_voids_and_reverses_only_the_requested_line_item(monkeypa
         "transaction_id": 11,
         "line_no": 3,
         "scope": "Line Item",
+        "approved_amount": "161.10",
     }
     line_update = next(
         (query, params)
         for query, params in cursor.executed
         if query.lstrip().startswith("UPDATE transaction_items")
     )
-    assert line_update[1] == ("Customer cancelled item", 1, 11, 3)
+    assert line_update[1] == (
+        Decimal("1.00"),
+        Decimal("161.10"),
+        "Active",
+        None,
+        None,
+        11,
+        3,
+    )
     assert movements[0][0][1:] == (
         15,
         1,
         "Stock In",
-        "2.00",
+        Decimal("1.00"),
         "Void Reversal",
     )
-    assert movements[0][1] == {"transaction_id": 11, "line_no": 3}
+    assert movements[0][1] == {
+        "transaction_id": 11,
+        "line_no": 3,
+        "approval_request_id": 52,
+    }
 
 
 def test_admin_reject_does_not_change_item_or_stock(monkeypatch):
@@ -235,7 +418,11 @@ def test_admin_reject_does_not_change_item_or_stock(monkeypatch):
         rows=[
             {"role": "Admin", "account_status": "Active"},
             {"transaction_id": 11},
-            {"status": "Completed"},
+            {
+                "status": "Completed",
+                "total_due": "607.00",
+                "voided_total": "0.00",
+            },
             {
                 "request_id": 52,
                 "transaction_id": 11,
@@ -256,6 +443,88 @@ def test_admin_reject_does_not_change_item_or_stock(monkeypatch):
     result = approval_service.decide_request(52, 1, "Cancel")
 
     assert result["status"] == "Cancelled"
+    assert not any(
+        query.lstrip().startswith("UPDATE transaction_items")
+        for query, _ in cursor.executed
+    )
+
+
+def test_admin_cannot_approve_a_line_that_is_already_voided(monkeypatch):
+    cursor = FakeCursor(
+        rows=[
+            {"role": "Admin", "account_status": "Active"},
+            {"transaction_id": 11},
+            {"status": "Completed"},
+            {
+                "request_id": 52,
+                "transaction_id": 11,
+                "line_no": 3,
+                "request_type": "Void",
+                "reason": "Customer cancelled item",
+                "status": "Pending",
+            },
+            {"product_id": 15, "quantity": "2.00", "line_status": "Voided"},
+        ]
+    )
+    use_cursor(monkeypatch, cursor)
+    monkeypatch.setattr(
+        approval_service,
+        "insert_movement",
+        lambda *_args, **_kwargs: pytest.fail(
+            "An already-voided item must not be restored twice"
+        ),
+    )
+
+    with pytest.raises(ApprovalError, match="Only Active line items") as error:
+        approval_service.decide_request(52, 1, "Approve")
+
+    assert error.value.status == 409
+    assert not any(
+        query.lstrip().startswith("UPDATE transaction_items")
+        for query, _ in cursor.executed
+    )
+
+
+def test_admin_refund_remains_transaction_scoped_without_stock_changes(monkeypatch):
+    cursor = FakeCursor(
+        rows=[
+            {"role": "Admin", "account_status": "Active"},
+            {"transaction_id": 11},
+            {
+                "status": "Completed",
+                "total_due": "607.00",
+                "voided_total": "0.00",
+            },
+            {
+                "request_id": 52,
+                "transaction_id": 11,
+                "line_no": None,
+                "request_type": "Refund",
+                "reason": "Customer refund",
+                "status": "Pending",
+            },
+        ]
+    )
+    use_cursor(monkeypatch, cursor)
+    monkeypatch.setattr(
+        approval_service,
+        "insert_movement",
+        lambda *_args, **_kwargs: pytest.fail(
+            "A refund must not restore inventory automatically"
+        ),
+    )
+
+    result = approval_service.decide_request(52, 1, "Approve")
+
+    assert result["status"] == "Approved"
+    assert result["scope"] == "Order"
+    transaction_update = next(
+        (query, params)
+        for query, params in cursor.executed
+        if query.lstrip().startswith("UPDATE transactions")
+    )
+    assert "status='Refunded'" in transaction_update[0]
+    assert transaction_update[1] == ("Customer refund", 1, 11)
     assert not any(
         query.lstrip().startswith("UPDATE transaction_items")
         for query, _ in cursor.executed
@@ -312,6 +581,9 @@ def test_main_line_item_cannot_be_approved_before_active_addons(monkeypatch):
             {
                 "product_id": 15,
                 "quantity": "2.00",
+                "voided_quantity": "0.00",
+                "voided_amount": "0.00",
+                "line_total": "200.00",
                 "line_status": "Active",
             },
             {"active_addons": 1},
@@ -354,7 +626,13 @@ def test_admin_direct_void_approves_one_order_request_and_voids_each_item(monkey
             None,
             admin,
             {"transaction_id": 11},
-            {"status": "Completed"},
+            {
+                "status": "Completed",
+                "total_due": "500.00",
+                "subtotal": "500.00",
+                "discount_amount": "0.00",
+                "voided_total": "0.00",
+            },
             {
                 "request_id": 52,
                 "transaction_id": 11,
@@ -363,10 +641,38 @@ def test_admin_direct_void_approves_one_order_request_and_voids_each_item(monkey
                 "reason": "Cancel order",
                 "status": "Pending",
             },
-            {"product_id": 15, "quantity": "1.00", "line_status": "Active"},
+            {
+                "product_id": 15,
+                "quantity": "1.00",
+                "voided_quantity": "0.00",
+                "voided_amount": "0.00",
+                "line_total": "300.00",
+                "line_status": "Active",
+            },
             {"active_addons": 0},
-            {"product_id": 16, "quantity": "1.00", "line_status": "Active"},
+            {"active_other_lines": 1},
+            {
+                "subtotal": "500.00",
+                "discount_amount": "0.00",
+                "total_due": "500.00",
+                "voided_total": "0.00",
+            },
+            {"total_due": "500.00", "voided_total": "300.00"},
+            {
+                "product_id": 16,
+                "quantity": "1.00",
+                "voided_quantity": "0.00",
+                "voided_amount": "0.00",
+                "line_total": "200.00",
+                "line_status": "Active",
+            },
             {"active_addons": 0},
+            {
+                "subtotal": "500.00",
+                "discount_amount": "0.00",
+                "total_due": "500.00",
+                "voided_total": "300.00",
+            },
         ],
         all_rows=[[{"line_no": 2}, {"line_no": 1}]],
     )

@@ -2,7 +2,11 @@
  // reports.js: Lechon De Jay Admin Reports
 
 import * as api from "./api.js";
-import { escapeHTML, showAlertPopup } from "./components.js";
+import {
+  escapeHTML,
+  showAlertPopup,
+  formatPhilippinesDateTime,
+} from "./components.js";
 
 const peso = (amount) =>
   amount == null || amount === ""
@@ -32,8 +36,28 @@ const percentage = (value, total) => {
 
 const safeDate = (value) => {
   if (!value) return null;
+  const dateOnly = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(value));
+  if (dateOnly) {
+    return new Date(
+      Number(dateOnly[1]),
+      Number(dateOnly[2]) - 1,
+      Number(dateOnly[3]),
+    );
+  }
   const date = new Date(value);
   return Number.isNaN(date.getTime()) ? null : date;
+};
+
+const safeDateTime = (value) => {
+  if (!value) return null;
+  const text = String(value).trim();
+  const isoDateTime = /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}/.test(text);
+  const hasTimezone = /(Z|[+-]\d{2}:?\d{2}|GMT|UTC)$/i.test(text);
+  return safeDate(
+    isoDateTime && !hasTimezone
+      ? `${text.replace(" ", "T")}Z`
+      : text,
+  );
 };
 
 const dateKey = (date) => {
@@ -55,15 +79,7 @@ const formatDate = (date) =>
     : "—";
 
 const formatDateTime = (date) =>
-  date
-    ? date.toLocaleString("en-PH", {
-        month: "short",
-        day: "numeric",
-        year: "numeric",
-        hour: "numeric",
-        minute: "2-digit",
-      })
-    : "—";
+  formatPhilippinesDateTime(date);
 
 const getRange = (mode, customStart, customEnd) => {
   const today = new Date();
@@ -90,32 +106,6 @@ const getRange = (mode, customStart, customEnd) => {
   end.setHours(23, 59, 59, 999);
 
   return { start, end };
-};
-
-const csvCell = (value) =>
-  `"${String(value ?? "").replace(/"/g, '""')}"`;
-
-const downloadCSV = (filename, rows) => {
-  if (!rows.length) {
-    showAlertPopup("There is no report data to export.");
-    return;
-  }
-
-  const csv = rows.map((row) => row.map(csvCell).join(",")).join("\n");
-  const blob = new Blob(["\uFEFF" + csv], {
-    type: "text/csv;charset=utf-8;",
-  });
-
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement("a");
-
-  link.href = url;
-  link.download = filename;
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-
-  URL.revokeObjectURL(url);
 };
 
 export async function renderReports(container, user) {
@@ -152,11 +142,10 @@ export async function renderReports(container, user) {
 
   const getInventoryItems = () => {
     const products = reportData?.inventory || [];
-    const rawMaterials = products.filter(
+    return products.filter(
       (product) =>
         String(product.product_type || "").toLowerCase() === "raw material"
     );
-    return rawMaterials.length ? rawMaterials : products;
   };
 
   const isLowStock = (product) =>
@@ -164,20 +153,7 @@ export async function renderReports(container, user) {
     Number(product.current_stock) > 0;
 
   const orderCountForShift = (shift) => {
-    const shiftCash = reportData?.staffCash?.shiftCash || [];
-    const cashierSales = reportData?.staffCash?.cashierSales || [];
-    const shiftRow = shiftCash.find(
-      (row) => Number(row.shift_id) === shift.shiftId
-    );
-    const cashierRow = cashierSales.find(
-      (row) => row.full_name === shift.staff
-    );
-    return (
-      shiftRow?.transaction_count ??
-      shift.salesCount ??
-      cashierRow?.transaction_count ??
-      null
-    );
+    return shift.salesCount ?? null;
   };
 
   const loadReportData = async () => {
@@ -202,36 +178,80 @@ export async function renderReports(container, user) {
     render();
 
     try {
-      const [
-        sales,
-        products,
-        inventory,
-        movements,
-        shifts,
-        staffCash,
-        exceptions,
-        previousSales,
-      ] = await Promise.all([
-        api.getSalesReport(startDate, endDate),
-        api.getProductPerformanceReport(startDate, endDate),
-        api.getInventoryReport(startDate, endDate),
-        api.getStockMovements({ startDate, endDate }),
-        api.getShifts(user, { startDate, endDate }),
-        api.getStaffCashReport(startDate, endDate),
-        api.getExceptionsReport(startDate, endDate),
-        api.getSalesReport(previousStart, previousEnd),
-      ]);
+      const requests = {};
+      const addRequest = (key, promise) => {
+        requests[key] = promise;
+      };
+
+      if (currentPage === "hub" || currentPage === "sales") {
+        addRequest("sales", api.getSalesReport(startDate, endDate));
+      }
+      if (currentPage === "hub" || currentPage === "sales") {
+        addRequest("previousSales", api.getSalesReport(previousStart, previousEnd));
+      }
+      if (currentPage === "hub" || currentPage === "products") {
+        addRequest("products", api.getProductPerformanceReport(startDate, endDate));
+      }
+      if (currentPage === "hub" || currentPage === "inventory") {
+        addRequest("inventory", api.getInventoryReport(startDate, endDate));
+      }
+      if (currentPage === "inventory") {
+        addRequest(
+          "movements",
+          api.getStockMovements({
+            startDate,
+            endDate,
+            productType: "Raw Material",
+          }),
+        );
+      }
+      if (currentPage === "staff") {
+        addRequest("staffCash", api.getStaffCashReport(startDate, endDate));
+      }
+      if (currentPage === "hub" || currentPage === "exceptions") {
+        addRequest("exceptions", api.getExceptionsReport(startDate, endDate));
+      }
+
+      const entries = await Promise.all(
+        Object.entries(requests).map(async ([key, promise]) => [
+          key,
+          await promise,
+        ]),
+      );
+      const loaded = Object.fromEntries(entries);
 
       if (version !== requestVersion) return;
       reportData = {
-        sales,
-        products,
-        inventory,
-        movements,
-        shifts,
-        staffCash,
-        exceptions,
-        previousSales,
+        sales: loaded.sales || { summary: {}, daily_sales: [], payment_methods: [] },
+        products: loaded.products || [],
+        inventory: loaded.inventory || [],
+        movements: loaded.movements || [],
+        shifts: (loaded.staffCash?.shiftCash || []).map((shift) => ({
+          shiftId: Number(shift.shift_id),
+          staff: shift.cashier_name || "",
+          shiftDate: safeDate(`${shift.shift_date}T00:00:00`),
+          salesCount:
+            shift.transaction_count == null
+              ? null
+              : Number(shift.transaction_count),
+          cashSales: Number(shift.cash_sales || 0),
+          expectedCash: Number(shift.expected_cash || 0),
+          actualCash:
+            shift.actual_cash == null ? null : Number(shift.actual_cash),
+          cashDifference:
+            shift.cash_difference == null
+              ? null
+              : Number(shift.cash_difference),
+          status: shift.shift_status,
+        })),
+        staffCash: loaded.staffCash || {},
+        exceptions: loaded.exceptions || {
+          voids_refunds: [],
+          stock_movements: [],
+          discount_exceptions: [],
+          pending_requests: [],
+        },
+        previousSales: loaded.previousSales || { summary: {} },
       };
       loading = false;
       render();
@@ -270,8 +290,8 @@ export async function renderReports(container, user) {
             : ""
         }
 
-        <button type="button" class="reports-export-btn" id="reports-export" ${loading || reportError ? "disabled" : ""}>
-          Export CSV
+        <button type="button" class="reports-export-btn" id="reports-pdf" ${loading || reportError ? "disabled" : ""}>
+          Download PDF
         </button>
       </section>
     `;
@@ -340,7 +360,7 @@ export async function renderReports(container, user) {
           </div>
           <div class="reports-hero-note">
             <strong>Every sale is accounted for.</strong>
-            <p>Sales reports reflect completed orders only. Voids and refunds are tracked separately in Exceptions.</p>
+            <p>Completed sales reflect remaining amounts after item voids. Voids and refunds are also listed in Exceptions.</p>
           </div>
         </section>
 
@@ -405,15 +425,19 @@ export async function renderReports(container, user) {
           <div>
             <button type="button" class="reports-back-btn" data-page="hub">← Reports Hub</button>
             <h1 class="page-title">Sales Report</h1>
-            <p class="muted">Revenue trends and payment breakdown.</p>
+            <p class="muted">Revenue trends and payment breakdown. Completed counts include partially voided orders; partially voided is a subset.</p>
           </div>
         </div>
 
         <section class="reports-stat-grid">
           ${renderStat("Gross Sales", peso(summary.gross_sales))}
           ${renderStat("Discounts", peso(summary.total_discounts))}
+          ${renderStat("Voided Amount", peso(summary.voided_amounts))}
+          ${renderStat("Refunded Amount", peso(summary.refunded_amounts))}
+          ${renderStat("Partially Voided Orders (subset of completed)", number(summary.partial_voided_transactions))}
           ${renderStat("Net Sales", peso(summary.net_sales))}
-          ${renderStat("Completed Orders", number(summary.completed_transactions))}
+          ${renderStat("Completed Orders (incl. partial voids)", number(summary.completed_transactions))}
+          ${renderStat("Refunded Transactions", number(summary.refunded_transactions))}
         </section>
 
         <section class="reports-panel">
@@ -465,6 +489,8 @@ export async function renderReports(container, user) {
                   <th>Date</th>
                   <th>Gross Sales</th>
                   <th>Discounts</th>
+                  <th>Voided Amount</th>
+                  <th>Refunded Amount</th>
                   <th>Net Sales</th>
                 </tr>
               </thead>
@@ -476,10 +502,12 @@ export async function renderReports(container, user) {
                         <td>${formatDate(safeDate(day.sale_date))}</td>
                         <td>${peso(day.gross_sales)}</td>
                         <td>${peso(day.discounts)}</td>
+                        <td>${peso(day.voided_amounts)}</td>
+                        <td>${peso(day.refunded_amounts)}</td>
                         <td><strong>${peso(day.net_sales)}</strong></td>
                       </tr>
                     `).join("")
-                    : renderTableMessage("No sales records found.", 4)
+                    : renderTableMessage("No sales records found.", 6)
                 }
               </tbody>
             </table>
@@ -582,7 +610,7 @@ export async function renderReports(container, user) {
           <div>
             <button type="button" class="reports-back-btn" data-page="hub">← Reports Hub</button>
             <h1 class="page-title">Inventory Report</h1>
-            <p class="muted">Ingredient stock levels and movement history.</p>
+            <p class="muted">Raw material ingredient stock levels and movement history.</p>
           </div>
         </div>
 
@@ -656,7 +684,7 @@ export async function renderReports(container, user) {
                   movements.length
                     ? movements.map((movement) => `
                       <tr>
-                        <td>${formatDateTime(safeDate(movement.dateTime))}</td>
+                        <td>${formatDateTime(safeDateTime(movement.dateTime))}</td>
                         <td>${escapeHTML(movement.productName || "—")}</td>
                         <td>${escapeHTML(movement.sku || "—")}</td>
                         <td>${escapeHTML(movement.movementType || "—")}</td>
@@ -692,7 +720,7 @@ export async function renderReports(container, user) {
           <div>
             <button type="button" class="reports-back-btn" data-page="hub">← Reports Hub</button>
             <h1 class="page-title">Staff &amp; Cash Report</h1>
-            <p class="muted">Cashier shift reconciliation and cash variance.</p>
+            <p class="muted">Cashier sales and recorded shift reconciliation, including cash variance.</p>
           </div>
         </div>
 
@@ -775,7 +803,10 @@ export async function renderReports(container, user) {
         discount_exceptions: discountExceptions,
         pending_requests: pendingRequests,
       } = reportData.exceptions;
-      const voids = reversals.filter((item) => item.status === "Voided");
+      const voids = reversals.filter(
+        (item) =>
+          item.status === "Voided" || item.status === "Partially Voided",
+      );
       const refunds = reversals.filter((item) => item.status === "Refunded");
 
       return `
@@ -816,7 +847,7 @@ export async function renderReports(container, user) {
                       <tr>
                         <td>${number(item.transaction_id)}</td>
                         <td>${escapeHTML(item.order_number || "—")}</td>
-                        <td>${formatDateTime(safeDate(item.date_time))}</td>
+                        <td>${formatDateTime(safeDateTime(item.date_time))}</td>
                         <td>${escapeHTML(item.discount_type || "—")}</td>
                         <td>${peso(item.discount_amount)}</td>
                         <td>${peso(item.total_due)}</td>
@@ -856,7 +887,7 @@ export async function renderReports(container, user) {
                         <td>${escapeHTML(item.request_type || "—")}</td>
                         <td>${escapeHTML(item.reason || "—")}</td>
                         <td>${escapeHTML(item.requested_by || "—")}</td>
-                        <td>${formatDateTime(safeDate(item.requested_at))}</td>
+                        <td>${formatDateTime(safeDateTime(item.requested_at))}</td>
                       </tr>
                     `).join("")
                     : renderTableMessage("No pending requests for this date range.", 7)
@@ -877,7 +908,9 @@ export async function renderReports(container, user) {
                   <th>Status</th>
                   <th>Staff</th>
                   <th>Reason</th>
-                  <th>Amount</th>
+                  <th>Original Total</th>
+                  <th>Voided Amount</th>
+                  <th>Net Amount</th>
                 </tr>
               </thead>
               <tbody>
@@ -885,15 +918,17 @@ export async function renderReports(container, user) {
                   reversals.length
                     ? reversals.map((item) => `
                       <tr>
-                        <td>${formatDateTime(safeDate(item.date_time))}</td>
+                        <td>${formatDateTime(safeDateTime(item.date_time))}</td>
                         <td>${escapeHTML(item.order_number || "—")}</td>
                         <td>${escapeHTML(item.status || "—")}</td>
                         <td>${escapeHTML(item.processed_by || "—")}</td>
                         <td>${escapeHTML(item.void_refund_reason || "—")}</td>
                         <td>${peso(item.total_due)}</td>
+                        <td>${peso(item.voided_total)}</td>
+                        <td>${peso(item.net_amount)}</td>
                       </tr>
                     `).join("")
-                    : renderTableMessage("No voided or refunded transactions for this date range.", 6)
+                    : renderTableMessage("No voided or refunded transactions for this date range.", 8)
                 }
               </tbody>
             </table>
@@ -903,7 +938,7 @@ export async function renderReports(container, user) {
       `;
     };
 
-    const getExportRows = () => {
+    /*
       if (currentPage === "products") {
         return [
           ["Product", "SKU", "Category", "Units Sold", "Revenue"],
@@ -1038,7 +1073,7 @@ export async function renderReports(container, user) {
           day.net_sales,
         ]),
       ];
-    };
+    */
 
     function render() {
       let pageContent;
@@ -1096,7 +1131,7 @@ export async function renderReports(container, user) {
       container.querySelectorAll("[data-page]").forEach((button) => {
         button.addEventListener("click", () => {
           currentPage = button.dataset.page;
-          render();
+          loadReportData();
         });
       });
 
@@ -1123,10 +1158,34 @@ export async function renderReports(container, user) {
       container.querySelector("#reports-retry")
         ?.addEventListener("click", loadReportData);
 
-      container.querySelector("#reports-export")
-        ?.addEventListener("click", () => {
-          const rows = getExportRows();
-          downloadCSV(`lechon-de-jay-${currentPage}-report.csv`, rows);
+      container.querySelector("#reports-pdf")
+        ?.addEventListener("click", async (event) => {
+          const button = event.currentTarget;
+          const reportType = {
+            sales: "sales",
+            products: "product-performance",
+            inventory: "inventory",
+            staff: "staff-cash",
+            exceptions: "exceptions",
+          }[currentPage];
+          if (!reportType) return;
+          button.disabled = true;
+          button.textContent = "Preparing...";
+          try {
+            const range = getCurrentRange();
+            const startDate = range.start ? dateKey(range.start) : "";
+            const endDate = range.end ? dateKey(range.end) : "";
+            await api.downloadReportPdf(
+              reportType,
+              startDate,
+              endDate,
+            );
+          } catch (error) {
+            showAlertPopup(error.message || "Unable to download the PDF report.");
+          } finally {
+            button.disabled = false;
+            button.textContent = "Download PDF";
+          }
         });
     }
 
