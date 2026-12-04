@@ -148,7 +148,7 @@ def upload_product_image(product_id):
     if not all(cloudinary_settings):
         raise DatabaseError(
             "Set CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, and "
-            "CLOUDINARY_API_SECRET in backend/.env.",
+            "CLOUDINARY_API_SECRET in your deployment environment.",
             503,
         )
 

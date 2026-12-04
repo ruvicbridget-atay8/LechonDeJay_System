@@ -8,6 +8,7 @@ import pytest
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
 import run
+import server
 
 app = run.app
 
@@ -28,6 +29,16 @@ def test_health_endpoint():
     response = client.get('/health')
     assert response.status_code == 200
     assert response.get_json() == {"status": "ok"}
+
+
+def test_vercel_entrypoint_exports_existing_flask_app():
+    assert server.app is app
+
+
+def test_database_port_is_an_integer():
+    from config import Config
+
+    assert isinstance(Config.DB_PORT, int)
 
 
 def test_session_lifetime_is_five_minutes_and_refreshes_on_request():
