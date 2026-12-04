@@ -93,8 +93,9 @@ docker compose down -v
 ## Vercel Deployment
 
 Deploy this repository as one Vercel project with the repository root as the
-project root. Vercel runs the Flask app from `server.py`; `vercel.json` builds
-the static frontend into `public/` so Vercel can serve it alongside the API.
+project root. The `frontend` service serves the static site. The `backend`
+service runs Flask, and `vercel.json` routes API paths to it on the same
+public origin.
 
 Add these environment variables to the Vercel project:
 
