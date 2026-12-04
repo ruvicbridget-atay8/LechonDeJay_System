@@ -1,11 +1,13 @@
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from pathlib import Path
 import re
 
 import pytest
 
 from app.services.report_pdf_service import (
     BODY_TEXT,
+    LOGO_PATH,
     WHITE,
     _styles,
     _summary_table,
@@ -14,6 +16,13 @@ from app.services.report_pdf_service import (
     _report_sections,
     create_report_pdf,
 )
+
+
+def test_report_logo_is_resolved_from_backend_assets():
+    expected_logo = Path(__file__).resolve().parents[1] / "assets" / "logo.png"
+
+    assert LOGO_PATH == expected_logo
+    assert LOGO_PATH.is_file()
 
 
 REPORTS = [
