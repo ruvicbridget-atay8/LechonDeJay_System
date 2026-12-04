@@ -11,7 +11,7 @@ accounts, and approval workflows.
 - Database: MySQL 8.0 (Railway in production)
 - Image storage: Cloudinary
 - Containerization: Docker
-- Deployment: Vercel (application), Railway (MySQL)
+- Deployment: Vercel
 
 ## Features
 
@@ -56,14 +56,31 @@ docker-compose.yml
 Create a `.env` file in the repository root. Do not commit this file.
 
 ```dotenv
-DB_USER=lechon_app
-DB_PASSWORD=replace-with-a-database-password
+LOCAL_DB_USER=lechon_app
+LOCAL_DB_PASSWORD=replace-with-a-local-database-password
 MYSQL_ROOT_PASSWORD=replace-with-a-root-password
 SECRET_KEY=replace-with-a-long-random-secret
 CLOUDINARY_CLOUD_NAME=your-cloud-name
 CLOUDINARY_API_KEY=your-api-key
 CLOUDINARY_API_SECRET=your-api-secret
 ```
+
+Docker Compose creates and uses the local MySQL database named `railway`, which
+matches the mounted schema, trigger, and seed SQL files. It uses the local
+MySQL container by default. To point the backend at Railway instead, add the
+Railway connection values to the same `.env` file:
+
+```dotenv
+DB_HOST=your-railway-public-host
+DB_PORT=your-railway-public-port
+DB_USER=your-railway-user
+DB_PASSWORD=your-railway-password
+DB_NAME=your-railway-database
+```
+
+Use Railway's public TCP host and port. The local MySQL container still starts,
+but the backend uses the `DB_*` values and sends application queries to Railway.
+Local app activity can therefore change live Railway data.
 
 Start the application:
 
@@ -105,7 +122,7 @@ DB_HOST=<Railway public MySQL host>
 DB_PORT=<Railway public MySQL port>
 DB_USER=<Railway MySQL user>
 DB_PASSWORD=<Railway MySQL password>
-DB_NAME=lechondejay_db
+DB_NAME=<Railway database name>
 SECRET_KEY=<long random secret>
 CLOUDINARY_CLOUD_NAME=<Cloudinary cloud name>
 CLOUDINARY_API_KEY=<Cloudinary API key>
@@ -155,15 +172,10 @@ require valid Cloudinary credentials.
 
 ## Test Accounts
 
-The MySQL seed data creates development accounts for testing:
-
 | Role    | Username   | Password       |
 |---------|------------|----------------|
 | Admin   | `admin`    | `Admin@123`    |
 | Cashier | `cashier1` | `Cashier@123`  |
-
-These accounts are for local development and Docker testing only. Change or
-remove them before using the system in a production environment.
 
 ## Tests
 
