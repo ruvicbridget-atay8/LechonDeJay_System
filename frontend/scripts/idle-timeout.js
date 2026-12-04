@@ -112,6 +112,8 @@ export function startIdleTimeout(user, onTimeout) {
     document.removeEventListener("mousemove", recordActivity);
     document.removeEventListener("wheel", recordActivity);
     document.removeEventListener("scroll", recordActivity);
+    document.removeEventListener("visibilitychange", onVisibilityChange);
+    window.removeEventListener("focus", recordActivity);
     window.removeEventListener("storage", onStorage);
     await onTimeout();
   }
@@ -136,6 +138,11 @@ export function startIdleTimeout(user, onTimeout) {
   for (const eventName of activityEvents) {
     document.addEventListener(eventName, recordActivity, { passive: true });
   }
+  function onVisibilityChange() {
+    if (document.visibilityState === "visible") recordActivity();
+  }
+  document.addEventListener("visibilitychange", onVisibilityChange);
+  window.addEventListener("focus", recordActivity);
   window.addEventListener("storage", onStorage);
 
   const timer = window.setInterval(async () => {
@@ -185,6 +192,8 @@ export function startIdleTimeout(user, onTimeout) {
     for (const eventName of activityEvents) {
       document.removeEventListener(eventName, recordActivity);
     }
+    document.removeEventListener("visibilitychange", onVisibilityChange);
+    window.removeEventListener("focus", recordActivity);
     window.removeEventListener("storage", onStorage);
   };
 }

@@ -11,7 +11,7 @@ services:
       - mysql_data:/var/lib/mysql
       - ./new_schema.sql:/docker-entrypoint-initdb.d/01-new-schema.sql:ro
       - ./new_triggers.sql:/docker-entrypoint-initdb.d/02-new-triggers.sql:ro
-      - ./database/new_seed_data.sql:/docker-entrypoint-initdb.d/03-new-seed-data.sql:ro
+      - ./database/new_seed_data.sql/new_seed_data.sql:/docker-entrypoint-initdb.d/03-new-seed-data.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u root -p\"$$MYSQL_ROOT_PASSWORD\" --silent"]
       interval: 5s
