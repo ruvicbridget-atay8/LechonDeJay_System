@@ -7,18 +7,13 @@ import {
   statusChip,
   escapeHTML,
   openModal,
+  formatPhilippinesDateTime,
 } from "./components.js";
+import { loadDraft, registerDraftForm } from "./drafts.js";
 
 // ---------- DATE FORMAT ----------
 const formatDate = (dateTime) => {
-  const date = new Date(dateTime);
-
-  if (Number.isNaN(date.getTime())) return "—";
-
-  return date.toLocaleString("en-PH", {
-    dateStyle: "medium",
-    timeStyle: "short",
-  });
+  return formatPhilippinesDateTime(dateTime);
 };
 
 // ---------- QUANTITY FORMAT ----------
@@ -82,7 +77,7 @@ function showStockNotice(title, message, type = "success") {
 }
 
 // ---------- RENDER STOCK MOVEMENT ----------
-export async function renderStock(container) {
+export async function renderStock(container, user) {
   container.innerHTML = `
     <h1 class="page-title">Stock Movement</h1>
     <p class="muted">Loading stock movement records...</p>
@@ -190,9 +185,14 @@ export async function renderStock(container) {
             </option>
           `).join("");
 
+          let movementDraft = null;
           const modal = openModal({
             title: "Log Stock Movement",
             size: "medium",
+            onClose: () => {
+              movementDraft?.clear();
+              movementDraft?.dispose();
+            },
 
             content: `
               <form id="stock-movement-form"
@@ -243,6 +243,18 @@ export async function renderStock(container) {
                   </small>
                 </div>
 
+                <div class="field" id="movement-expiry-field" hidden>
+                  <label for="movement-expiry">Expiration Date</label>
+                  <input id="movement-expiry"
+                         name="expiryDate"
+                         class="input"
+                         type="date"
+                         aria-describedby="expiry-help">
+                  <small class="muted" id="expiry-help">
+                    Optional. Accepted only for Stock In with the Delivery reason.
+                  </small>
+                </div>
+
                 <div class="field">
                   <label for="movement-reason">Reason</label>
 
@@ -289,6 +301,19 @@ export async function renderStock(container) {
           const reasonInput = form.querySelector("#movement-reason");
           const errorMessage = form.querySelector("#movement-error");
           const saveButton = form.querySelector("#save-stock-movement");
+          const expiryField = form.querySelector("#movement-expiry-field");
+          const expiryInput = form.querySelector("#movement-expiry");
+          const previousMovementDraft = loadDraft(
+            user.id,
+            "stock-movement",
+          );
+          if (
+            ["in", "out", "adjustment"].includes(
+              previousMovementDraft?.movementType?.value,
+            )
+          ) {
+            typeInput.value = previousMovementDraft.movementType.value;
+          }
 
           // ---------- UPDATE QUANTITY INSTRUCTIONS ----------
           function updateQuantityInstructions() {
@@ -310,6 +335,7 @@ export async function renderStock(container) {
 
               quantityInput.min = "0.001";
               quantityInput.placeholder = "Enter quantity to add";
+              expiryField.hidden = false;
 
             } else if (type === "out") {
               quantityLabel.textContent = "Quantity to Remove";
@@ -319,6 +345,8 @@ export async function renderStock(container) {
 
               quantityInput.min = "0.001";
               quantityInput.placeholder = "Enter quantity to remove";
+              expiryField.hidden = true;
+              expiryInput.value = "";
 
             } else {
               quantityLabel.textContent = "Adjustment Quantity";
@@ -328,6 +356,8 @@ export async function renderStock(container) {
 
               quantityInput.removeAttribute("min");
               quantityInput.placeholder = "Enter a signed quantity";
+              expiryField.hidden = true;
+              expiryInput.value = "";
             }
 
             quantityInput.value = "";
@@ -337,11 +367,18 @@ export async function renderStock(container) {
             "change",
             updateQuantityInstructions
           );
+          updateQuantityInstructions();
+          movementDraft = registerDraftForm(
+            form,
+            user.id,
+            "stock-movement",
+          );
 
           // ---------- CANCEL ----------
           form
             .querySelector("#cancel-stock-movement")
             .addEventListener("click", () => {
+              movementDraft.clear();
               modal.close();
             });
 
@@ -372,11 +409,19 @@ export async function renderStock(container) {
                 movementType: formData.get("movementType"),
                 quantity: formData.get("quantity"),
                 reason: formData.get("reason"),
+                expiryDate: formData.get("movementType") === "in"
+                  ? formData.get("expiryDate")
+                  : null,
               });
 
+              movementDraft.clear();
               modal.close();
               try {
-                table.setData(await api.getStockMovements());
+                const [movements] = await Promise.all([
+                  api.getStockMovements(),
+                  api.getInventory(),
+                ]);
+                table.setData(movements);
               } catch (error) {
                 showStockNotice(
                   "Movement Saved, History Not Refreshed",
@@ -402,8 +447,6 @@ export async function renderStock(container) {
               saveButton.textContent = "Save Movement";
             }
           });
-
-          updateQuantityInstructions();
 
         } catch (error) {
           console.error("Unable to open stock movement form:", error);

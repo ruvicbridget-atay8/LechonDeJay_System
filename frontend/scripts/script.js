@@ -25,6 +25,14 @@ const pages = {
   reports: renderReports,
 };
 
+let loginMessage = "";
+try {
+  loginMessage = sessionStorage.getItem("lechon_login_message") || "";
+  sessionStorage.removeItem("lechon_login_message");
+} catch {
+  // The login screen remains available when session storage is disabled.
+}
+
 async function start() {
   try {
     const user = await api.getCurrentUser();
@@ -33,9 +41,11 @@ async function start() {
       return;
     }
 
-    renderLogin((authenticatedUser) =>
-      renderShell(authenticatedUser, pages, start),
+    renderLogin(
+      (authenticatedUser) => renderShell(authenticatedUser, pages, start),
+      loginMessage || "",
     );
+    loginMessage = "";
   } catch (error) {
     console.error("Unable to verify the current session:", error);
     renderLogin(

@@ -236,7 +236,7 @@ def test_list_shifts_cashier_filter(monkeypatch):
     assert "COUNT(t.transaction_id)" in query
     assert "t.status = 'Completed'" in query
     assert "pm.method_name = 'Cash'" in query
-    assert "t.date_time < s.shift_date + INTERVAL 1 DAY" in query
+    assert "t.date_time < DATE_ADD(s.shift_date, INTERVAL 16 HOUR)" in query
     assert "s.user_id = %s" in query
     assert "s.actual_cash IS NULL" in query
     assert params == (

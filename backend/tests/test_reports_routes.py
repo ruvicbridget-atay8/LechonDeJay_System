@@ -93,6 +93,111 @@ def test_exceptions_report(client):
     movements.assert_called_once_with(1, "2026-11-01", "2026-11-30")
 
 
+def test_all_generated_reports_are_downloadable_pdfs(client, monkeypatch):
+    from app.routes import reports
+
+    report_results = {
+        "get_sales_summary": {},
+        "get_daily_sales": [],
+        "get_payment_method_report": [],
+        "get_sales_pdf_transaction_report": [],
+        "get_product_sales_report": [],
+        "get_inventory_report": [],
+        "get_inventory_movement_history": [],
+        "get_inventory_pdf_stock_position": [],
+        "get_inventory_pdf_movement_history": [],
+        "get_inventory_pdf_fifo_batches": [],
+        "get_cashier_sales_report": [],
+        "get_shift_cash_report": [],
+        "get_void_refund_report": [],
+        "get_discount_exception_report": [],
+        "get_pending_request_report": [],
+        "get_stock_movement_report": [],
+    }
+    for service_name, result in report_results.items():
+        monkeypatch.setattr(
+            reports.report_service,
+            service_name,
+            lambda *args, _result=result: _result,
+        )
+
+    for report_name in (
+        "sales",
+        "product-performance",
+        "inventory",
+        "staff-cash",
+        "exceptions",
+    ):
+        with login(client):
+            response = client.get(
+                f"/reports/{report_name}/pdf"
+                + DATES
+            )
+
+        assert response.status_code == 200
+        assert response.mimetype == "application/pdf"
+        assert response.headers["Content-Disposition"].startswith("attachment;")
+        assert response.data.startswith(b"%PDF-")
+
+
+def test_inventory_pdf_uses_complete_current_and_period_data(client):
+    with login(client):
+        with patch(
+            "app.routes.reports.report_service.get_inventory_pdf_stock_position",
+            return_value=[],
+        ) as stock_position, patch(
+            "app.routes.reports.report_service.get_inventory_pdf_movement_history",
+            return_value=[],
+        ) as movements, patch(
+            "app.routes.reports.report_service.get_inventory_pdf_fifo_batches",
+            return_value=[],
+        ) as batches:
+            response = client.get("/reports/inventory/pdf" + DATES)
+
+    assert response.status_code == 200
+    assert response.mimetype == "application/pdf"
+    stock_position.assert_called_once_with(1)
+    movements.assert_called_once_with(1, "2026-11-01", "2026-11-30")
+    batches.assert_called_once_with(1)
+
+
+def test_sales_pdf_includes_detailed_transactions(client):
+    with login(client):
+        with patch(
+            "app.routes.reports.report_service.get_sales_summary",
+            return_value={},
+        ), patch(
+            "app.routes.reports.report_service.get_daily_sales",
+            return_value=[],
+        ), patch(
+            "app.routes.reports.report_service.get_payment_method_report",
+            return_value=[],
+        ), patch(
+            "app.routes.reports.report_service.get_sales_pdf_transaction_report",
+            return_value=[],
+        ) as transactions, patch(
+            "app.routes.reports.report_pdf_service.create_report_pdf",
+            return_value=b"%PDF-test",
+        ) as create_pdf:
+            response = client.get("/reports/sales/pdf" + DATES)
+
+    assert response.status_code == 200
+    assert response.mimetype == "application/pdf"
+    transactions.assert_called_once_with(1, "2026-11-01", "2026-11-30")
+    assert create_pdf.call_args.args[1]["transactions"] == []
+
+
+def test_unknown_generated_report_type_returns_404(client):
+    with login(client):
+        response = client.get("/reports/not-a-report/pdf")
+
+    assert response.status_code == 404
+    assert response.json == {
+        "success": False,
+        "message": "Report type not found.",
+    }
+
+
 def test_reports_require_login(client):
     for url in (
         "/reports/sales", "/reports/product-performance", "/reports/inventory",

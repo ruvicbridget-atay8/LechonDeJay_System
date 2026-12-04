@@ -30,6 +30,16 @@ def test_health_endpoint():
     assert response.get_json() == {"status": "ok"}
 
 
+def test_session_lifetime_is_five_minutes_and_refreshes_on_request():
+    from datetime import timedelta
+
+    assert app.config["PERMANENT_SESSION_LIFETIME"] == timedelta(
+        minutes=run.SESSION_LIFETIME_MINUTES
+    )
+    assert run.SESSION_LIFETIME_MINUTES == 5
+    assert app.config["SESSION_REFRESH_EACH_REQUEST"] is True
+
+
 @pytest.mark.parametrize(
     "origin",
     [
@@ -176,6 +186,7 @@ def test_login_is_public_and_creates_session(monkeypatch):
     with client.session_transaction() as session:
         assert session["user_id"] == 1
         assert session["role"] == "Cashier"
+        assert session.permanent is True
 
 
 # Checks database probe failures. Expected: HTTP 503 with a generic message, not internal error details.

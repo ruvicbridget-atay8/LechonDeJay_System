@@ -1,6 +1,11 @@
 // approvals.js: Admin approval queue for void and refund requests.
 import * as api from "./api.js";
-import { escapeHTML, renderTable, openModal } from "./components.js";
+import {
+  escapeHTML,
+  renderTable,
+  openModal,
+  formatPhilippinesDateTime,
+} from "./components.js";
 
 const peso = (n) =>
   "₱ " +
@@ -10,18 +15,14 @@ const peso = (n) =>
   });
 
 const when = (value) =>
-  value
-    ? new Date(value).toLocaleString("en-PH", {
-        year: "numeric",
-        month: "short",
-        day: "numeric",
-        hour: "numeric",
-        minute: "2-digit",
-      })
-    : "—";
+  formatPhilippinesDateTime(value);
 
 function showRequestDetails(t, user, onChange) {
   const items = Array.isArray(t.items) ? t.items : [];
+  const requestedItem = items.find(
+    (item) => Number(item.lineNo) === Number(t.lineNo),
+  );
+  const partialVoid = Number(t.voidedAmount || 0) > 0;
   const price = (item) => Number(item.price ?? item.unitPrice ?? 0);
   const received = Number(t.amountReceived || t.amountTendered || 0);
 
@@ -30,10 +31,26 @@ function showRequestDetails(t, user, onChange) {
         .map(
           (item) => `
         <tr>
-          <td>${escapeHTML(item.name || "Unnamed item")}<small>${escapeHTML(item.sku || "")}</small></td>
-          <td>${escapeHTML(item.qty ?? 0)}</td>
+          <td>
+            ${escapeHTML(item.name || "Unnamed item")}
+            <small>${escapeHTML(item.sku || "")}</small>
+            ${item.lineStatus === "Voided"
+              ? `<small class="status-chip status-muted">Voided${item.voidReason ? `: ${escapeHTML(item.voidReason)}` : ""}</small>`
+              : ""}
+            ${Number(item.voidedQty || 0) > 0
+              ? `<small class="status-chip status-muted">Voided ${escapeHTML(item.voidedQty)} of ${escapeHTML(item.qty)}; ${escapeHTML(item.remainingQty)} remaining</small>`
+              : ""}
+          </td>
+          <td>${escapeHTML(item.qty ?? 0)}${Number(item.voidedQty || 0) > 0
+            ? `<small>${escapeHTML(item.voidedQty)} voided</small>`
+            : ""}</td>
           <td>${peso(price(item))}</td>
-          <td>${peso(item.lineTotal ?? price(item) * Number(item.qty || 0))}</td>
+          <td>
+            ${peso(Number(item.lineTotal ?? price(item) * Number(item.qty || 0)) - Number(item.voidedAmount || 0))}
+            ${Number(item.voidedAmount || 0) > 0
+              ? `<small>Original: ${peso(item.lineTotal)}</small>`
+              : ""}
+          </td>
         </tr>`,
         )
         .join("")
@@ -41,7 +58,9 @@ function showRequestDetails(t, user, onChange) {
 
   const content = `
     <div class="transaction-status-section transaction-status-top">
-      <span class="transaction-status-completed">Completed Order</span>
+      <span class="${partialVoid ? "transaction-status-reversed" : "transaction-status-completed"}">
+        ${partialVoid ? "Partially Voided Order" : "Completed Order"}
+      </span>
     </div>
 
     <div class="transaction-receipt">
@@ -70,14 +89,22 @@ function showRequestDetails(t, user, onChange) {
       <div class="transaction-receipt-totals">
         <div><span>Subtotal</span><strong>${peso(t.subtotal)}</strong></div>
         <div><span>Discount</span><strong>${peso(t.discountAmount ?? t.discount)}</strong></div>
-        <div class="transaction-total-due"><span>Total Due</span><strong>${peso(t.total)}</strong></div>
-        <div><span>Amount Received</span><strong>${peso(received)}</strong></div>
-        <div><span>Change</span><strong>${peso(t.change)}</strong></div>
+        <div><span>Original Total</span><strong>${peso(t.total)}</strong></div>
+        ${partialVoid
+          ? `<div><span>Previously Voided</span><strong>${peso(t.voidedAmount)}</strong></div>
+             <div class="transaction-total-due"><span>Adjusted Net Total</span><strong>${peso(t.netTotal)}</strong></div>`
+          : `<div class="transaction-total-due"><span>Total Due</span><strong>${peso(t.total)}</strong></div>`}
+        <div><span>Original Amount Received</span><strong>${peso(received)}</strong></div>
+        <div><span>Original Change</span><strong>${peso(t.change)}</strong></div>
       </div>
 
       <section class="transaction-request-record">
         <h3>Void / Refund Request</h3>
         <p><strong>Request Type:</strong> ${escapeHTML(t.requestType || "—")}</p>
+        <p><strong>Scope:</strong> ${escapeHTML(t.scope || "Order")}</p>
+        ${t.lineNo != null
+          ? `<p><strong>Line Item:</strong> ${escapeHTML(requestedItem?.name || "Selected item")} × ${escapeHTML(t.requestedQuantity ?? requestedItem?.remainingQty ?? requestedItem?.qty ?? "—")} requested (line ${escapeHTML(t.lineNo)})</p>`
+          : ""}
         <p><strong>Reason:</strong></p>
         <div class="transaction-reason-display">${escapeHTML(t.requestReason || "—")}</div>
       </section>
@@ -100,7 +127,22 @@ function showRequestDetails(t, user, onChange) {
 
   document
     .getElementById("approval-cancel")
-    .addEventListener("click", () => modal?.close?.());
+    .addEventListener("click", async (event) => {
+      const button = event.currentTarget;
+      button.disabled = true;
+      button.textContent = "Cancelling...";
+      errorEl.hidden = true;
+      try {
+        await api.cancelTransactionRequest(t.requestId);
+        modal?.close?.();
+        onChange();
+      } catch (err) {
+        errorEl.textContent = err.message || "Unable to cancel the request.";
+        errorEl.hidden = false;
+        button.disabled = false;
+        button.textContent = "Cancel";
+      }
+    });
 
   approveBtn.addEventListener("click", async () => {
     errorEl.hidden = true;
@@ -108,7 +150,7 @@ function showRequestDetails(t, user, onChange) {
     approveBtn.textContent = "Approving...";
 
     try {
-      await api.approveTransactionRequest(t.transactionId, user.name);
+      await api.approveTransactionRequest(t.requestId);
       modal?.close?.();
       onChange();
     } catch (err) {
@@ -140,7 +182,12 @@ export async function renderApprovals(container, user, onChange) {
       {
         key: "itemName",
         label: "Items",
-        render: (t) => escapeHTML(t.itemName || "—"),
+        render: (t) =>
+          escapeHTML(
+            t.lineNo == null
+              ? t.itemName || "—"
+              : `${t.itemName || "Selected item"} × ${t.requestedQuantity ?? "—"}`,
+          ),
       },
       { key: "total", label: "Total", render: (t) => peso(t.total) },
       {

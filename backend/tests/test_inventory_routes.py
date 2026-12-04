@@ -253,11 +253,13 @@ def test_stock_movement_endpoints_are_admin_only_and_filter_history(monkeypatch)
         movement_type="Stock Out",
         quantity="2.00",
         reason="Spoilage",
+        expiry_date=None,
     )
 
     response = client.get(
         "/stock/movements?sku=MEAL-001&movement_type=adjustment"
         "&start_date=2026-11-01&end_date=2026-11-19"
+        "&product_type=Raw+Material"
     )
     assert response.status_code == 200
     assert response.get_json()["movements"][0]["date_time"] == "2026-11-19 03:00:00"
@@ -268,7 +270,34 @@ def test_stock_movement_endpoints_are_admin_only_and_filter_history(monkeypatch)
         movement_type="Adjustment",
         start_date=date(2026, 11, 1),
         end_date=date(2026, 11, 19),
+        product_type="Raw Material",
     )
+
+
+def test_fifo_batch_endpoint_is_admin_only(monkeypatch):
+    from app.routes import stock
+    from app.services import auth_service
+
+    account = _account("Cashier")
+    monkeypatch.setattr(auth_service, "_get_account", lambda _: account)
+    list_batches = Mock(return_value=[{
+        "batch_id": 4,
+        "sku": "MEAL-001",
+        "quantity_remaining": Decimal("3.00"),
+    }])
+    monkeypatch.setattr(stock.inventory_service, "get_stock_batches", list_batches)
+
+    client = app.test_client()
+    _login_as(client)
+    assert client.get("/stock/batches?sku=MEAL-001").status_code == 403
+    list_batches.assert_not_called()
+
+    account["role"] = "Admin"
+    response = client.get("/stock/batches?sku=MEAL-001")
+
+    assert response.status_code == 200
+    assert response.get_json()["batches"][0]["sku"] == "MEAL-001"
+    list_batches.assert_called_once_with(sku="MEAL-001")
 
 
 # Checks malformed stock movement requests and filters. Expected: invalid movement types and dates return HTTP 400.

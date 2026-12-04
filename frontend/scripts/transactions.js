@@ -8,7 +8,9 @@ import {
   openModal,
   escapeHTML,
   showAlertPopup,
+  formatPhilippinesDateTime,
 } from "./components.js";
+import { registerDraftForm } from "./drafts.js";
 
 const formatCurrency = (amount) =>
   `₱ ${Number(amount || 0).toLocaleString("en-PH", {
@@ -17,15 +19,7 @@ const formatCurrency = (amount) =>
   })}`;
 
 const formatDate = (dateTime) => {
-  if (!dateTime) return "—";
-
-  const date = new Date(dateTime);
-  if (Number.isNaN(date.getTime())) return "—";
-
-  return date.toLocaleString("en-PH", {
-    dateStyle: "medium",
-    timeStyle: "short",
-  });
+  return formatPhilippinesDateTime(dateTime);
 };
 
 const getPayment = (t) => t.paymentMethod || t.payment || t.paymentType || "—";
@@ -59,6 +53,9 @@ const getItemTotal = (item) =>
       item.total ??
       getItemPrice(item) * Number(item.qty || 0),
   );
+
+const getNetItemTotal = (item) =>
+  Math.max(0, getItemTotal(item) - Number(item.voidedAmount || 0));
 
 const getDiscountAmount = (transaction) =>
   Number(transaction.discountAmount ?? transaction.discount ?? 0);
@@ -173,12 +170,34 @@ function showRequestSuccess(container, user) {
 }
 
 // ---------- TRANSACTION DETAILS ----------
-function showTransactionDetails(transaction, user, container) {
+async function showTransactionDetails(transaction, user, container) {
+  if (!Array.isArray(transaction.items)) {
+    try {
+      transaction = await api.getTransactionDetails(
+        transaction.transactionId,
+        user,
+      );
+    } catch (error) {
+      showAlertPopup(error.message || "Could not load transaction details.");
+      return;
+    }
+  }
+
   const items = Array.isArray(transaction.items) ? transaction.items : [];
 
   const status = String(transaction.status || "Completed").toLowerCase();
 
   const reversed = ["voided", "refunded"].includes(status);
+  const refunded = status === "refunded";
+  const effectiveNetTotal = refunded
+    ? 0
+    : Number(transaction.netTotal ?? transaction.total ?? 0);
+  const refundedAmount = refunded
+    ? Math.max(0, Number(transaction.total || 0) - Number(transaction.voidedAmount || 0))
+    : 0;
+  const hasVoidAdjustment = Number(transaction.voidedAmount || 0) > 0;
+  const partialVoid =
+    status === "completed" && hasVoidAdjustment;
 
   const requestStatus = String(transaction.requestStatus || "").toLowerCase();
 
@@ -193,13 +212,28 @@ function showTransactionDetails(transaction, user, container) {
                 <td>
                   ${escapeHTML(item.name || "Unnamed item")}
                   <small>${escapeHTML(item.sku || "")}</small>
+                  ${Number(item.voidedQty || 0) > 0
+                    ? `<small class="status-chip status-muted">Voided ${escapeHTML(item.voidedQty)} of ${escapeHTML(item.qty)}; ${escapeHTML(item.remainingQty)} remaining</small>`
+                    : ""}
+                  ${(transaction.voidRecords || [])
+                    .filter((record) => Number(record.lineNo) === Number(item.lineNo))
+                    .map((record) => `<small>Void: ${escapeHTML(record.voidedQuantity ?? record.requestedQuantity ?? "—")} unit(s), ${formatCurrency(record.approvedAmount)}${record.reason ? `; ${escapeHTML(record.reason)}` : ""}</small>`)
+                    .join("")}
+                  ${item.lineStatus === "Voided" && !(transaction.voidRecords || []).some((record) => Number(record.lineNo) === Number(item.lineNo))
+                    ? `<small class="status-chip status-muted">Voided${item.voidReason ? `: ${escapeHTML(item.voidReason)}` : ""}</small>`
+                    : ""}
                 </td>
 
                 <td>${escapeHTML(item.qty ?? 0)}</td>
 
                 <td>${formatCurrency(getItemPrice(item))}</td>
 
-                <td>${formatCurrency(getItemTotal(item))}</td>
+                <td>
+                  ${formatCurrency(getNetItemTotal(item))}
+                  ${Number(item.voidedAmount || 0) > 0
+                    ? `<small>Original: ${formatCurrency(getItemTotal(item))}</small><small>Voided: ${formatCurrency(item.voidedAmount)}</small>`
+                    : ""}
+                </td>
               </tr>
             `,
         )
@@ -210,7 +244,9 @@ function showTransactionDetails(transaction, user, container) {
           </tr>
         `;
 
-  const statusLabel = reversed
+  const statusLabel = partialVoid
+    ? "Partially Voided Order"
+    : reversed
     ? status === "voided"
       ? "Voided"
       : "Refunded"
@@ -287,6 +323,41 @@ function showTransactionDetails(transaction, user, container) {
                   <option value="Void">Void</option>
                   <option value="Refund">Refund</option>
                 </select>
+              </div>
+
+              <div class="form-group" id="transaction-void-scope-group" hidden>
+                 <label for="transaction-void-scope">Void Scope *</label>
+                 <select id="transaction-void-scope" name="voidScope">
+                   <option value="order">Whole Order</option>
+                   <option value="item">Individual Item</option>
+                 </select>
+              </div>
+
+
+              <div class="form-group" id="transaction-void-item-group" hidden>
+                 <label for="transaction-void-item">Item to Void *</label>
+                 <select id="transaction-void-item" name="lineNo">
+                   ${items
+                     .filter((item) => Number(item.remainingQty ?? item.qty) > 0)
+                     .map((item) =>
+                       `<option value="${escapeHTML(item.lineNo)}">
+                         ${escapeHTML(item.name || "Unnamed item")} - ${escapeHTML(item.remainingQty ?? item.qty)} available of ${escapeHTML(item.qty ?? 0)}
+                       </option>`,
+                     )
+                     .join("")}
+                 </select>
+              </div>
+
+              <div class="form-group" id="transaction-void-quantity-group" hidden>
+                <label for="transaction-void-quantity">Quantity to Void *</label>
+                <input
+                  type="number"
+                  id="transaction-void-quantity"
+                  name="requestedQuantity"
+                  min="0.01"
+                  step="0.01"
+                  required
+                >
               </div>
 
               <div class="form-group">
@@ -487,18 +558,44 @@ function showTransactionDetails(transaction, user, container) {
             <strong>${formatCurrency(discountAmount)}</strong>
           </div>
 
-          <div class="transaction-total-due">
-            <span>Total Due</span>
+          <div>
+            <span>Original Total</span>
             <strong>${formatCurrency(transaction.total)}</strong>
           </div>
 
+          ${hasVoidAdjustment
+            ? `<div>
+                <span>Voided Amount</span>
+                <strong>${formatCurrency(transaction.voidedAmount)}</strong>
+              </div>
+              ${refunded
+                ? `<div><span>Refunded Amount</span><strong>${formatCurrency(refundedAmount)}</strong></div>`
+                : ""}
+              <div class="transaction-total-due">
+                <span>${refunded ? "Effective Net Amount (Refunded)" : "Adjusted Net Total"}</span>
+                <strong>${formatCurrency(effectiveNetTotal)}</strong>
+              </div>`
+            : refunded
+              ? `<div>
+                  <span>Refunded Amount</span>
+                  <strong>${formatCurrency(refundedAmount)}</strong>
+                </div>
+                <div class="transaction-total-due">
+                  <span>Effective Net Amount (Refunded)</span>
+                  <strong>${formatCurrency(effectiveNetTotal)}</strong>
+                </div>`
+              : `<div class="transaction-total-due">
+                  <span>Total Due</span>
+                  <strong>${formatCurrency(transaction.total)}</strong>
+                </div>`}
+
           <div>
-            <span>Amount Received</span>
+            <span>Original Amount Received</span>
             <strong>${formatCurrency(getReceived(transaction))}</strong>
           </div>
 
           <div>
-            <span>Change</span>
+            <span>Original Change</span>
             <strong>${formatCurrency(getChange(transaction))}</strong>
           </div>
         </div>
@@ -512,11 +609,28 @@ function showTransactionDetails(transaction, user, container) {
       </div>
     `;
 
+  const requestDraftKey = `void-refund:${transaction.transactionId}`;
+  let requestDraft = null;
+  let adminVoidDraft = null;
   const modal = openModal({
     title: "Transaction Details",
     content,
     size: "large",
+    onClose: () => {
+      requestDraft?.clear();
+      requestDraft?.dispose();
+      adminVoidDraft?.clear();
+      adminVoidDraft?.dispose();
+    },
   });
+  const requestForm = modal.element.querySelector("#void-refund-form");
+  requestDraft = requestForm
+    ? registerDraftForm(requestForm, user.id, requestDraftKey)
+    : null;
+  const adminVoidForm = modal.element.querySelector("#admin-void-form");
+  adminVoidDraft = adminVoidForm
+    ? registerDraftForm(adminVoidForm, user.id, requestDraftKey)
+    : null;
 
   const kitchenButton = modal?.element?.querySelector("#print-kitchen-ticket");
   const receiptButton = modal?.element?.querySelector("#print-transaction-receipt");
@@ -551,25 +665,66 @@ function showTransactionDetails(transaction, user, container) {
     receiptButton.disabled = true;
     try {
       const receipt = await api.getTransactionReceipt(transaction.transactionId);
+      const voidRecords = Array.isArray(receipt.void_records)
+        ? receipt.void_records
+        : [];
       const items = (receipt.items || [])
         .map(
-          (item) =>
-            `<tr><td>${escapeHTML(item.product_name)} x${escapeHTML(item.quantity)}</td><td>${formatCurrency(item.line_total)}</td></tr>`,
+          (item) => {
+            const lineVoids = voidRecords.filter(
+              (record) => Number(record.line_no) === Number(item.line_no),
+            );
+            const voidDetails = lineVoids.map((record) =>
+              `<small>Voided ${escapeHTML(record.requested_quantity ?? "—")} unit(s) · ${formatCurrency(record.approved_amount)}${record.reason ? ` · ${escapeHTML(record.reason)}` : ""}</small>`,
+            ).join("");
+            return `
+            <tr>
+              <td>
+                ${escapeHTML(item.product_name)}
+                <small>Original quantity: ${escapeHTML(item.quantity)} · Voided: ${escapeHTML(item.voided_quantity || 0)} · Remaining: ${escapeHTML(Number(item.quantity || 0) - Number(item.voided_quantity || 0))}</small>
+                ${voidDetails}
+                ${Number(item.voided_quantity || 0) > 0
+                  ? `<small>Cumulative voided amount: ${formatCurrency(item.voided_amount)}</small>`
+                  : ""}
+              </td>
+              <td>${formatCurrency(Math.max(0, Number(item.line_total || 0) - Number(item.voided_amount || 0)))}</td>
+            </tr>`;
+          },
         )
         .join("");
+      const voidedAmount = Number(receipt.voided_total || 0);
+      const netTotal = Math.max(
+        0,
+        Number(receipt.total_due || 0) - voidedAmount,
+      );
+      const refunded = receipt.status === "Refunded";
+      const effectiveNet = refunded ? 0 : netTotal;
+      const refundedAmount = refunded ? netTotal : 0;
       printHtml("Transaction Receipt", `
         <h1>LECHON DE JAY</h1>
-        <h2>Transaction Receipt</h2>
+        <h2>${refunded ? "Refunded Transaction Receipt" : "Transaction Receipt"}</h2>
         <div class="meta">
           <p>Order# ${escapeHTML(receipt.order_number)}</p>
           <p>Transaction# ${escapeHTML(receipt.transaction_id)}</p>
+          <p>Status: ${escapeHTML(receipt.status || "Completed")}</p>
+          <p>Date &amp; Time: ${escapeHTML(formatDate(receipt.date_time))}</p>
+          <p>Order Type: ${escapeHTML(receipt.order_type || "—")}</p>
         </div>
         <table class="items">${items}</table>
         <p class="line">Subtotal <strong>${formatCurrency(receipt.subtotal)}</strong></p>
         <p class="line">Discount <strong>${formatCurrency(receipt.discount_amount)}</strong></p>
-        <p class="line total"><strong>Total</strong><strong>${formatCurrency(receipt.total_due)}</strong></p>
-        <p class="line">Amount Tendered <strong>${formatCurrency(receipt.amount)}</strong></p>
-        <p class="line">Change <strong>${formatCurrency(Number(receipt.amount || 0) - Number(receipt.total_due || 0))}</strong></p>
+        <p class="line"><strong>Original Total</strong><strong>${formatCurrency(receipt.total_due)}</strong></p>
+        ${voidedAmount > 0
+          ? `<p class="line">Cumulative Voided Amount <strong>${formatCurrency(voidedAmount)}</strong></p>`
+          : ""}
+        ${refunded
+          ? `<p class="line">Refunded Amount <strong>${formatCurrency(refundedAmount)}</strong></p>
+             <p class="line total"><strong>Effective Net Amount (Refunded)</strong><strong>${formatCurrency(effectiveNet)}</strong></p>`
+          : voidedAmount > 0
+            ? `<p class="line total"><strong>Adjusted Net Total</strong><strong>${formatCurrency(effectiveNet)}</strong></p>`
+            : `<p class="line total"><strong>Total</strong><strong>${formatCurrency(receipt.total_due)}</strong></p>`}
+        <p class="line">Original Amount Tendered <strong>${formatCurrency(receipt.amount)}</strong></p>
+        <p class="line">Original Change <strong>${formatCurrency(Number(receipt.amount || 0) - Number(receipt.total_due || 0))}</strong></p>
       `);
     } catch (error) {
       showAlertPopup(error.message || "Could not print the receipt.");
@@ -603,6 +758,7 @@ if (user.role === "Admin") {
   cancelBtn?.addEventListener("click", () => {
     if (!voidForm) return;
 
+    adminVoidDraft?.clear();
     voidForm.reset();
     voidForm.hidden = true;
     voidBtn.disabled = false;
@@ -640,6 +796,7 @@ if (user.role === "Admin") {
         reasonText
       );
 
+      adminVoidDraft?.clear();
       modal?.close?.();
 
       await renderTransactions(container, user);
@@ -657,15 +814,60 @@ if (user.role === "Admin") {
   return;
 }
 
-  const form = modal?.element?.querySelector("#void-refund-form");
+  const form = requestForm;
 
   if (!form) return;
+
+  const requestTypeInput = form.elements.requestType;
+  const voidScopeGroup = form.querySelector("#transaction-void-scope-group");
+  const voidScopeInput = form.elements.voidScope;
+  const voidItemGroup = form.querySelector("#transaction-void-item-group");
+  const voidQuantityGroup = form.querySelector(
+    "#transaction-void-quantity-group",
+  );
+  const lineInput = form.elements.lineNo;
+  const quantityInput = form.elements.requestedQuantity;
+
+  const updateSelectedItem = () => {
+    const selectedItem = items.find(
+      (item) => Number(item.lineNo) === Number(lineInput.value),
+    );
+    const available = Number(
+      selectedItem?.remainingQty ?? selectedItem?.qty ?? 0,
+    );
+    quantityInput.max = String(available);
+    quantityInput.value = available > 0 ? String(available) : "";
+  };
+
+  const updateVoidScope = () => {
+    const isVoid = requestTypeInput.value === "Void";
+    const itemScope = isVoid && voidScopeInput.value === "item";
+    voidScopeGroup.hidden = !isVoid;
+    voidItemGroup.hidden = !itemScope;
+    voidQuantityGroup.hidden = !itemScope;
+    quantityInput.required = itemScope;
+    if (itemScope) updateSelectedItem();
+  };
+
+  requestTypeInput.addEventListener("change", updateVoidScope);
+  voidScopeInput.addEventListener("change", updateVoidScope);
+  lineInput.addEventListener("change", updateSelectedItem);
+  updateVoidScope();
 
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
 
     const requestType = form.elements.requestType.value;
     const reasonText = form.elements.reason.value.trim();
+    const voidScope = form.elements.voidScope.value;
+    const lineNo = Number(form.elements.lineNo.value);
+    const requestedQuantity = Number(quantityInput.value);
+    const selectedItem = items.find(
+      (item) => Number(item.lineNo) === lineNo,
+    );
+    const availableQuantity = Number(
+      selectedItem?.remainingQty ?? selectedItem?.qty ?? 0,
+    );
 
     const errorElement = form.querySelector("#transaction-request-error");
 
@@ -681,6 +883,29 @@ if (user.role === "Admin") {
       return;
     }
 
+    if (
+      requestType === "Void" &&
+      voidScope === "item" &&
+      (!Number.isInteger(lineNo) || lineNo < 1)
+    ) {
+      errorElement.textContent = "Please select an active item to void.";
+      errorElement.hidden = false;
+      return;
+    }
+
+    if (
+      requestType === "Void" &&
+      voidScope === "item" &&
+      (!Number.isFinite(requestedQuantity) ||
+        requestedQuantity <= 0 ||
+        requestedQuantity > availableQuantity)
+    ) {
+      errorElement.textContent =
+        "Enter a quantity greater than zero and no more than the item's remaining quantity.";
+      errorElement.hidden = false;
+      return;
+    }
+
     submitButton.disabled = true;
     submitButton.textContent = "Submitting...";
 
@@ -690,8 +915,17 @@ if (user.role === "Admin") {
         requestType,
         reason: reasonText,
         staff: user.name,
+        lineNo:
+          requestType === "Void" && voidScope === "item"
+            ? lineNo
+            : null,
+        requestedQuantity:
+          requestType === "Void" && voidScope === "item"
+            ? requestedQuantity
+            : null,
       });
 
+      requestDraft?.clear();
       modal.close();
       showRequestSuccess(container, user);
     } catch (error) {
@@ -774,12 +1008,21 @@ export async function renderTransactions(container, user) {
         {
           key: "total",
           label: "Total",
-          render: (t) => formatCurrency(t.total),
+          render: (t) => {
+            const refunded = getStatus(t) === "Refunded";
+            const adjusted = refunded || Number(t.voidedAmount || 0) > 0;
+            if (!adjusted) return formatCurrency(t.total);
+            const effectiveNet = refunded ? 0 : Number(t.netTotal ?? t.total);
+            return `<div>${refunded ? "Effective net" : "Adjusted net"}: ${formatCurrency(effectiveNet)}</div><div>Original: ${formatCurrency(t.total)}</div>${refunded ? `<div>Refunded: ${formatCurrency(Math.max(0, Number(t.total) - Number(t.voidedAmount || 0)))}</div>` : ""}`;
+          },
         },
         {
           key: "status",
           label: "Status",
-          render: (t) => statusChip(getStatus(t)),
+          render: (t) =>
+            Number(t.voidedAmount || 0) > 0 && getStatus(t) === "Completed"
+              ? `<span class="status-chip status-warning">Partially Voided</span>`
+              : statusChip(getStatus(t)),
         },
       ],
 

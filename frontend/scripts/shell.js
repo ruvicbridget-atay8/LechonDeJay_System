@@ -1,6 +1,8 @@
 // shell.js: sidebar + top bar + content area, shared by Cashier and Admin.
 import * as api from "./api.js";
 import { NAV } from "./menu.js";
+import { saveOpenDrafts } from "./drafts.js";
+import { startIdleTimeout, stopIdleTimeout } from "./idle-timeout.js";
 
 let onHash = null;
 
@@ -12,6 +14,16 @@ const initials = (name) =>
 
 // pages = { pos: (container, user) => {...}, ... }  (filled in script.js)
 export function renderShell(user, pages, onLogout) {
+  startIdleTimeout(user, async () => {
+    saveOpenDrafts();
+    try {
+      await api.logout();
+    } catch (error) {
+      console.error("Unable to clear the expired session:", error);
+    }
+    api.redirectToLogin();
+  });
+
   const items = NAV[user.role] || [];
   const today = new Date().toLocaleDateString("en-GB", {
     day: "numeric", month: "long", year: "numeric",
@@ -124,6 +136,7 @@ export function renderShell(user, pages, onLogout) {
     shellError.hidden = true;
     try {
       await api.logout();
+      stopIdleTimeout();
       window.removeEventListener("hashchange", onHash);
       history.replaceState(null, "", location.pathname);
       await onLogout();

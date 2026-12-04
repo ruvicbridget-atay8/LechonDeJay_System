@@ -1,4 +1,5 @@
 from contextlib import contextmanager
+from datetime import date, datetime
 from decimal import Decimal
 from unittest.mock import MagicMock
 
@@ -63,6 +64,7 @@ def test_create_product_records_opening_stock_as_delivery(monkeypatch):
         "Stock In",
         Decimal("3.00"),
         "Delivery",
+        date(2026, 12, 1),
     )
     assert any("INSERT INTO manages" in call.args[0] for call in cursor.execute.call_args_list)
 
@@ -232,6 +234,48 @@ def test_manual_movement_records_stock_out_and_updates_unavailable_status(monkey
     )
 
 
+def test_delivery_movement_records_expiry_on_its_fifo_batch(monkeypatch):
+    from app.services import inventory_service
+
+    cursor = MagicMock()
+    cursor.lastrowid = 32
+    cursor.fetchone.side_effect = [
+        {
+            "product_id": 15,
+            "current_stock": Decimal("5.00"),
+            "status": "Available",
+        },
+        {"current_stock": Decimal("8.00")},
+    ]
+    monkeypatch.setattr(
+        inventory_service,
+        "db_transaction",
+        lambda: _transaction_with(cursor),
+    )
+
+    inventory_service.log_manual_movement(
+        15,
+        7,
+        "Stock In",
+        "3.00",
+        "Delivery",
+        expiry_date="2027-01-15",
+    )
+
+    movement_insert = next(
+        call.args for call in cursor.execute.call_args_list
+        if "INSERT INTO stock_movement" in call.args[0]
+    )
+    assert movement_insert[1] == (
+        15,
+        7,
+        "Stock In",
+        Decimal("3.00"),
+        "Delivery",
+        date(2027, 1, 15),
+    )
+
+
 # Checks product archiving. Expected: status becomes Archived, a manage record is written, and no delete runs.
 def test_archive_product_updates_status_without_deleting(monkeypatch):
     from app.services import inventory_service
@@ -383,4 +427,106 @@ def test_stock_movement_history_includes_sku_and_staff_name(monkeypatch):
 
     assert "p.sku" in captured["query"]
     assert "u.full_name AS staff_name" in captured["query"]
+    assert "sm.transaction_id" in captured["query"]
+    assert "sm.line_no" in captured["query"]
+    assert "sm.expiry_date" in captured["query"]
     assert "JOIN users u" in captured["query"]
+
+
+def test_stock_movement_history_can_filter_product_type(monkeypatch):
+    from app.services import inventory_service
+
+    captured = {}
+    monkeypatch.setattr(
+        inventory_service,
+        "fetch_all",
+        lambda query, params=(): captured.update(
+            query=query, params=params
+        ) or [],
+    )
+
+    inventory_service.get_stock_movements(product_type="Raw Material")
+
+    assert "AND p.product_type = %s" in captured["query"]
+    assert captured["params"] == ("Raw Material",)
+
+
+def test_stock_movement_date_range_uses_philippines_calendar_days():
+    from app.services import inventory_service
+
+    assert inventory_service._utc_stock_movement_bounds(
+        date(2026, 11, 1),
+        date(2026, 11, 18),
+    ) == (
+        datetime(2026, 10, 31, 16),
+        datetime(2026, 11, 18, 16),
+    )
+
+
+def test_stock_batches_are_returned_oldest_first_and_can_be_filtered(monkeypatch):
+    from app.services import inventory_service
+
+    captured = {}
+
+    def fake_fetch_all(query, params=()):
+        captured["query"] = query
+        captured["params"] = params
+        return []
+
+    monkeypatch.setattr(inventory_service, "fetch_all", fake_fetch_all)
+
+    inventory_service.get_stock_batches(" meal-001 ")
+
+    assert "FROM stock_batches sb" in captured["query"]
+    assert "sb.quantity_remaining" in captured["query"]
+    assert "ORDER BY p.name, sb.received_at, sb.batch_id" in captured["query"]
+    assert captured["params"] == ("MEAL-001",)
+
+
+def test_sale_movement_links_to_line_for_fifo_batch_tracking():
+    from app.services import inventory_service
+
+    cursor = MagicMock()
+    cursor.lastrowid = 41
+
+    movement_id = inventory_service.insert_movement(
+        cursor,
+        15,
+        7,
+        "Stock Out",
+        "2.00",
+        "Sale",
+        transaction_id=81,
+        line_no=3,
+    )
+
+    query, params = cursor.execute.call_args.args
+    assert movement_id == 41
+    assert "transaction_id, line_no" in query
+    assert params == (15, 7, "Stock Out", Decimal("2.00"), "Sale", 81, 3)
+
+
+def test_delivery_movement_carries_batch_expiry_date():
+    from app.services import inventory_service
+
+    cursor = MagicMock()
+    inventory_service.insert_movement(
+        cursor,
+        15,
+        7,
+        "Stock In",
+        "4.00",
+        "Delivery",
+        expiry_date="2027-01-15",
+    )
+
+    query, params = cursor.execute.call_args.args
+    assert "expiry_date" in query
+    assert params == (
+        15,
+        7,
+        "Stock In",
+        Decimal("4.00"),
+        "Delivery",
+        date(2027, 1, 15),
+    )

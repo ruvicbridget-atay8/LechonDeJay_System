@@ -1,4 +1,4 @@
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from tracemalloc import start
 from uuid import uuid4
@@ -16,6 +16,7 @@ from app.services.inventory_service import (
 
 CENT = Decimal("0.01")
 MAX_MONEY = Decimal("99999999.99")
+PHILIPPINES_TIME = timezone(timedelta(hours=8), "PHT")
 
 
 def money_decimal(value):
@@ -38,7 +39,7 @@ def money_decimal(value):
 
 
 def _date_range(start_date, end_date):
-    """Return an inclusive date range using an exclusive end."""
+    """Return inclusive Philippines dates as exclusive UTC query bounds."""
     try:
         start = date.fromisoformat(str(start_date))
         end = date.fromisoformat(str(end_date))
@@ -54,7 +55,14 @@ def _date_range(start_date, end_date):
             400,
     )
 
-    return start, end + timedelta(days=1)
+    start_local = datetime.combine(start, time.min, tzinfo=PHILIPPINES_TIME)
+    end_local = datetime.combine(
+        end + timedelta(days=1), time.min, tzinfo=PHILIPPINES_TIME
+    )
+    return (
+        start_local.astimezone(timezone.utc).replace(tzinfo=None),
+        end_local.astimezone(timezone.utc).replace(tzinfo=None),
+    )
 
 
 def _validate_cart(cursor, cart_items):
@@ -330,6 +338,8 @@ def checkout(
                 "Stock Out",
                 line["quantity"],
                 "Sale",
+                transaction_id,
+                line["line_no"],
             )
 
     return {
@@ -387,6 +397,24 @@ def get_transaction(transaction_id, requester_user_id):
         JOIN products p ON p.product_id = ti.product_id
         WHERE ti.transaction_id = %s
         ORDER BY ti.line_no
+        """,
+        (transaction_id,),
+    )
+    transaction["void_records"] = fetch_all(
+        """
+        SELECT ar.request_id, ar.line_no, ar.requested_quantity,
+               ar.approved_amount, ar.reason, ar.status, ar.requested_at,
+               ar.reviewed_at, requester.full_name AS requested_by_name,
+               reviewer.full_name AS reviewed_by_name
+        FROM approval_requests ar
+        JOIN users requester
+          ON requester.user_id = ar.requested_by_user_id
+        LEFT JOIN users reviewer
+          ON reviewer.user_id = ar.reviewed_by_user_id
+        WHERE ar.transaction_id = %s
+          AND ar.request_type = 'Void'
+          AND ar.status = 'Approved'
+        ORDER BY ar.requested_at, ar.request_id
         """,
         (transaction_id,),
     )
@@ -575,12 +603,19 @@ def get_kitchen_ticket(transaction_id, requester_user_id):
 
     items = []
     for item in transaction["items"]:
+        if item.get("line_status", "Active") != "Active":
+            continue
+        quantity = Decimal(str(item["quantity"])) - Decimal(
+            str(item.get("voided_quantity") or 0)
+        )
+        if quantity <= 0:
+            continue
         items.append(
             {
                 "line_no": item["line_no"],
                 "product_id": item["product_id"],
                 "product_name": item["product_name"],
-                "quantity": item["quantity"],
+                "quantity": quantity,
                 "parent_line_no": item["parent_line_no"],
                 "is_addon": item["is_addon"],
             }

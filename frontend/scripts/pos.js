@@ -1,6 +1,7 @@
 // pos.js: POS screen.
 import * as api from "./api.js";
 import { showAlertPopup } from "./components.js";
+import { clearDraft, loadDraft, saveDraft } from "./drafts.js";
 
 const CATEGORIES = [
   "All",
@@ -146,6 +147,7 @@ let orderType = "Dine In";
 let lineCounter = 1;
 let checkout = emptyCheckout();
 let discountTypes = [];
+let currentPosUserId = null;
 
 export const getCart = () => cart;
 export const getOrderType = () => orderType;
@@ -306,6 +308,55 @@ export async function renderPos(container, user) {
     return;
   }
   discountTypes = types.filter((t) => t.active);
+
+  let restoredOrder = false;
+  if (String(currentPosUserId) !== String(user.id)) {
+    currentPosUserId = user.id;
+    cart = [];
+    orderType = "Dine In";
+    lineCounter = 1;
+    checkout = emptyCheckout();
+
+    const savedOrder = loadDraft(user.id, "pos-order");
+    if (savedOrder && Array.isArray(savedOrder.items)) {
+      cart = savedOrder.items.filter(
+        (line) =>
+          line &&
+          Number.isFinite(Number(line.id)) &&
+          Number.isFinite(Number(line.qty)) &&
+          Number(line.qty) > 0 &&
+          typeof line.sku === "string" &&
+          typeof line.name === "string",
+      );
+      if (cart.length) {
+        lineCounter = Math.max(...cart.map((line) => Number(line.id))) + 1;
+      }
+      if (["Dine In", "Take-out"].includes(savedOrder.orderType)) {
+        orderType = savedOrder.orderType;
+      }
+      if (savedOrder.checkout && typeof savedOrder.checkout === "object") {
+        checkout = { ...emptyCheckout(), ...savedOrder.checkout };
+      }
+      if (!discountTypes.some((type) => type.name === checkout.discountType)) {
+        checkout.discountType = "Regular";
+      }
+      if (!PAYMENT_METHODS.some((method) => method.value === checkout.paymentMethod)) {
+        checkout.paymentMethod = "Cash";
+      }
+      restoredOrder =
+        cart.length > 0 ||
+        orderType !== "Dine In" ||
+        checkout.discountType !== "Regular" ||
+        checkout.paymentMethod !== "Cash" ||
+        Boolean(
+          checkout.discountId ||
+            checkout.discountName ||
+            checkout.customerName ||
+            checkout.customerContact ||
+            checkout.amountReceived,
+        );
+    }
+  }
 
   container.innerHTML = `
     <div class="pos">
@@ -483,6 +534,36 @@ export async function renderPos(container, user) {
     notice.hidden = !msg;
   }
 
+  function savePosDraft() {
+    if (
+      !cart.length &&
+      orderType === "Dine In" &&
+      checkout.discountType === "Regular" &&
+      checkout.paymentMethod === "Cash" &&
+      !checkout.discountId &&
+      !checkout.discountName &&
+      !checkout.customerName &&
+      !checkout.customerContact &&
+      !checkout.amountReceived
+    ) {
+      clearDraft(user.id, "pos-order");
+      return;
+    }
+    saveDraft(user.id, "pos-order", {
+      items: cart,
+      orderType,
+      checkout: {
+        discountType: checkout.discountType,
+        discountId: checkout.discountId,
+        discountName: checkout.discountName,
+        customerName: checkout.customerName,
+        customerContact: checkout.customerContact,
+        paymentMethod: checkout.paymentMethod,
+        amountReceived: checkout.amountReceived,
+      },
+    });
+  }
+
   function addToCart(product) {
     if (!product || Number(product.stock) <= 0) return;
     showNotice("");
@@ -545,6 +626,7 @@ export async function renderPos(container, user) {
       linesBox.innerHTML = cart.map(lineHtml).join("");
     }
     drawTotals();
+    savePosDraft();
   }
 
   /* ---------- Subtotal, discount, total ---------- */
@@ -557,6 +639,7 @@ export async function renderPos(container, user) {
     document.getElementById("co-discount").textContent = "-" + peso(discount);
     document.getElementById("co-total").textContent = peso(getTotal());
     drawPayment(); // the total changed, so the change changes too
+    savePosDraft();
   }
 
   function syncIdFields() {
@@ -625,6 +708,7 @@ export async function renderPos(container, user) {
     el.addEventListener("input", () => {
       checkout[key] = el.value;
       el.classList.remove("is-invalid");
+      savePosDraft();
     });
   }
 
@@ -665,6 +749,7 @@ export async function renderPos(container, user) {
         change: saved.change,
       };
       resetOrder();
+      clearDraft(user.id, "pos-order");
       // The order succeeded; don't leave the covered checkout button saying "Saving...".
       placeBtn.textContent = "Place Order";
       showOrderPlaced(summary, () => {
@@ -712,6 +797,7 @@ export async function renderPos(container, user) {
   typeSelect.value = orderType;
   typeSelect.addEventListener("change", () => {
     orderType = typeSelect.value;
+    savePosDraft();
   });
 
   discountSelect.value = checkout.discountType;
@@ -732,12 +818,14 @@ export async function renderPos(container, user) {
     checkout.paymentMethod = btn.dataset.method;
     errorEl.hidden = true;
     drawPayment();
+    savePosDraft();
   });
 
   receivedInput.addEventListener("input", () => {
     if (!isCash()) return;
     checkout.amountReceived = receivedInput.value;
     drawPayment();
+    savePosDraft();
   });
 
   placeBtn.addEventListener("click", onPlaceOrder);
@@ -769,4 +857,5 @@ export async function renderPos(container, user) {
   syncIdFields();
   drawCatalog();
   drawCart();
+  if (restoredOrder) showNotice("Your unfinished order was restored.");
 }

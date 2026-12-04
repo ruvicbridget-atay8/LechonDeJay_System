@@ -1,3 +1,5 @@
+from datetime import timedelta
+
 from flask import Flask, jsonify
 from flask_cors import CORS
 from werkzeug.exceptions import RequestEntityTooLarge
@@ -15,9 +17,15 @@ from app.routes import (
     users_bp,
 )
 
+SESSION_LIFETIME_MINUTES = 5
+
 app = Flask(__name__)
 app.json.sort_keys = False
 app.config["MAX_CONTENT_LENGTH"] = 2 * 1024 * 1024 + 64 * 1024
+app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(
+    minutes=SESSION_LIFETIME_MINUTES
+)
+app.config["SESSION_REFRESH_EACH_REQUEST"] = True
 
 
 @app.errorhandler(RequestEntityTooLarge)

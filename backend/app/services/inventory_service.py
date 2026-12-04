@@ -1,5 +1,5 @@
 import re
-from datetime import date, datetime
+from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 
 from app.services.database_service import (
@@ -39,6 +39,33 @@ PRODUCT_COLUMNS = """
     (p.current_stock <= p.reorder_level) AS is_low_stock,
     (p.expiry_date IS NOT NULL AND p.expiry_date < CURDATE()) AS is_expired
 """
+PHILIPPINES_TIME = timezone(timedelta(hours=8), "PHT")
+
+
+def _utc_stock_movement_bounds(start_date, end_date):
+    """Convert inclusive Philippines calendar dates to UTC query bounds."""
+    try:
+        start = date.fromisoformat(str(start_date)) if start_date is not None else None
+        end = date.fromisoformat(str(end_date)) if end_date is not None else None
+    except (TypeError, ValueError):
+        raise DatabaseError("Movement dates must use YYYY-MM-DD.", 400) from None
+
+    if start is not None and end is not None and end < start:
+        raise DatabaseError("End date cannot be before start date.", 400)
+    if end == date.max:
+        raise DatabaseError("End date is outside the supported range.", 400)
+
+    def to_utc(value):
+        return (
+            datetime.combine(value, time.min, tzinfo=PHILIPPINES_TIME)
+            .astimezone(timezone.utc)
+            .replace(tzinfo=None)
+        )
+
+    return (
+        to_utc(start) if start is not None else None,
+        to_utc(end + timedelta(days=1)) if end is not None else None,
+    )
 
 
 def positive_id(value, field):
@@ -272,6 +299,10 @@ def insert_movement(
     movement_type,
     quantity,
     reason,
+    transaction_id=None,
+    line_no=None,
+    expiry_date=None,
+    approval_request_id=None,
 ):
     """
     Insert a stock movement within an existing database transaction.
@@ -280,25 +311,51 @@ def insert_movement(
     This function does not commit independently.
     """
     quantity = quantity_decimal(quantity)
+    if (transaction_id is None) != (line_no is None):
+        raise DatabaseError(
+            "Transaction ID and line number must be provided together.", 400
+        )
+    if transaction_id is not None:
+        transaction_id = positive_id(transaction_id, "Transaction ID")
+        line_no = positive_id(line_no, "Line number")
+    if approval_request_id is not None:
+        approval_request_id = positive_id(
+            approval_request_id, "Approval request ID"
+        )
+    if (reason == "Void Reversal") != (approval_request_id is not None):
+        raise DatabaseError(
+            "Void reversals must be linked to their approval request.", 400
+        )
+    expiry_date = optional_date(expiry_date)
+    if expiry_date is not None and not (
+        movement_type == "Stock In" and reason == "Delivery"
+    ):
+        raise DatabaseError("Expiry date can only be set for a delivery.", 400)
+
+    columns = [
+        "product_id",
+        "user_id",
+        "movement_type",
+        "quantity",
+        "reason",
+    ]
+    values = [product_id, user_id, movement_type, quantity, reason]
+    if transaction_id is not None:
+        columns.extend(("transaction_id", "line_no"))
+        values.extend((transaction_id, line_no))
+    if approval_request_id is not None:
+        columns.append("approval_request_id")
+        values.append(approval_request_id)
+    if expiry_date is not None:
+        columns.append("expiry_date")
+        values.append(expiry_date)
 
     cursor.execute(
-        """
-        INSERT INTO stock_movement (
-            product_id,
-            user_id,
-            movement_type,
-            quantity,
-            reason
-        )
-        VALUES (%s, %s, %s, %s, %s)
+        f"""
+        INSERT INTO stock_movement ({", ".join(columns)})
+        VALUES ({", ".join(["%s"] * len(values))})
         """,
-        (
-            product_id,
-            user_id,
-            movement_type,
-            quantity,
-            reason,
-        ),
+        tuple(values),
     )
 
     return cursor.lastrowid
@@ -310,6 +367,7 @@ def log_manual_movement(
     movement_type,
     quantity,
     reason,
+    expiry_date=None,
 ):
     """
     Record manual stock movement.
@@ -337,6 +395,11 @@ def log_manual_movement(
             raise DatabaseError("An adjustment cannot be 0.", 400)
     elif quantity <= 0:
         raise DatabaseError("Quantity must be above 0.", 400)
+    expiry_date = optional_date(expiry_date)
+    if expiry_date is not None and not (
+        movement_type == "Stock In" and reason == "Delivery"
+    ):
+        raise DatabaseError("Expiry date can only be set for a delivery.", 400)
 
     with db_transaction() as cursor:
         cursor.execute(
@@ -364,6 +427,7 @@ def log_manual_movement(
             movement_type,
             quantity,
             reason,
+            expiry_date=expiry_date,
         )
 
         cursor.execute(
@@ -459,6 +523,7 @@ def create_product(product_data, user_id):
                 "Stock In",
                 product["current_stock"],
                 "Delivery",
+                expiry_date=product["expiry_date"],
             )
             cursor.execute(
                 "SELECT current_stock FROM products WHERE product_id = %s",
@@ -685,8 +750,10 @@ def get_stock_movements(
     end_date=None,
     sku=None,
     movement_type=None,
+    product_type=None,
 ):
     """Retrieve stock movement history with optional filters."""
+    start_bound, end_bound = _utc_stock_movement_bounds(start_date, end_date)
     query = """
         SELECT
             sm.movement_id,
@@ -698,6 +765,9 @@ def get_stock_movements(
             sm.movement_type,
             sm.quantity,
             sm.reason,
+            sm.transaction_id,
+            sm.line_no,
+            sm.expiry_date,
             sm.date_time
         FROM stock_movement sm
         JOIN products p
@@ -717,22 +787,54 @@ def get_stock_movements(
         query += " AND p.sku = %s"
         params.append(required_text(sku, "SKU", 30).upper())
 
+    if product_type is not None:
+        if product_type not in {"Finished Good", "Raw Material"}:
+            raise DatabaseError("Invalid product type.", 400)
+        query += " AND p.product_type = %s"
+        params.append(product_type)
+
     if movement_type is not None:
         if movement_type not in {"Stock In", "Stock Out", "Adjustment"}:
             raise DatabaseError("Invalid movement type.", 400)
         query += " AND sm.movement_type = %s"
         params.append(movement_type)
 
-    if start_date is not None:
+    if start_bound is not None:
         query += " AND sm.date_time >= %s"
-        params.append(start_date)
+        params.append(start_bound)
 
-    if end_date is not None:
-        query += " AND sm.date_time < " "DATE_ADD(%s, INTERVAL 1 DAY)"
-        params.append(end_date)
+    if end_bound is not None:
+        query += " AND sm.date_time < %s"
+        params.append(end_bound)
 
     query += " ORDER BY sm.date_time DESC, sm.movement_id DESC"
 
+    return fetch_all(query, tuple(params))
+
+
+def get_stock_batches(sku=None):
+    """Return FIFO batches in the order stock is consumed."""
+    query = """
+        SELECT
+            sb.batch_id,
+            sb.product_id,
+            p.sku,
+            p.name AS product_name,
+            sb.source_movement_id,
+            sb.received_at,
+            sb.quantity_received,
+            sb.quantity_remaining,
+            sb.expiry_date
+        FROM stock_batches sb
+        JOIN products p ON p.product_id = sb.product_id
+    """
+    params = []
+
+    if sku is not None:
+        query += " WHERE p.sku = %s"
+        params.append(required_text(sku, "SKU", 30).upper())
+
+    query += " ORDER BY p.name, sb.received_at, sb.batch_id"
     return fetch_all(query, tuple(params))
 
 

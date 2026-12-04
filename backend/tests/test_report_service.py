@@ -1,5 +1,5 @@
 
-from datetime import date, timedelta
+from datetime import datetime, timedelta
 
 import pytest
 
@@ -50,8 +50,8 @@ def test_valid_date_range():
         "2026-11-01", "2026-11-18"
     )
 
-    assert start == date(2026, 11, 1)
-    assert end == date(2026, 11, 19)
+    assert start == datetime(2026, 10, 31, 16)
+    assert end == datetime(2026, 11, 18, 16)
 
 
 @pytest.mark.parametrize("start,end,message", [
@@ -112,7 +112,46 @@ def test_sales_summary(mock_reports):
     assert "status = 'Voided'" in query
     assert "status = 'Refunded'" in query
     assert "SUM(" in query
-    assert params == (date(2026, 11, 1), date(2026, 11, 19))
+    assert "voided_amounts" in query
+    assert "total_due - voided_total" in query
+    assert "partial_voided_transactions" in query
+    assert params == (
+        datetime(2026, 10, 31, 16),
+        datetime(2026, 11, 18, 16),
+    )
+
+
+def test_sales_pdf_transaction_report_is_period_scoped_without_multiplying_rows(mock_reports):
+    report_service.get_sales_pdf_transaction_report(
+        1, "2026-11-01", "2026-11-18"
+    )
+
+    _, query, params = report_query(mock_reports)
+    for column in (
+        "t.order_number",
+        "t.date_time",
+        "staff.full_name AS processed_by",
+        "pm.method_name AS payment_method",
+        "t.subtotal AS gross_amount",
+        "t.discount_amount",
+        "t.voided_total AS voided_amount",
+        "AS refunded_amount",
+        "AS net_amount",
+        "t.status",
+    ):
+        assert column in query
+    assert "FROM transactions t" in query
+    assert "JOIN users staff" in query
+    assert "JOIN payment_methods pm" in query
+    assert "transaction_items" not in query
+    assert "approval_requests" not in query
+    assert "WHERE t.date_time >= %s" in query
+    assert "AND t.date_time < %s" in query
+    assert "ORDER BY t.date_time ASC, t.transaction_id ASC" in query
+    assert params == (
+        datetime(2026, 10, 31, 16),
+        datetime(2026, 11, 18, 16),
+    )
 
 
 def test_daily_sales(mock_reports):
@@ -123,9 +162,11 @@ def test_daily_sales(mock_reports):
     assert result
     _, query, params = report_query(mock_reports)
 
-    assert "status = 'Completed'" in query
-    assert "GROUP BY DATE(date_time)" in query
-    assert params[1] == date(2026, 11, 19)
+    assert "voided_amounts" in query
+    assert "total_due - voided_total" in query
+    assert "refunded_amounts" in query
+    assert "GROUP BY DATE(DATE_ADD(date_time, INTERVAL 8 HOUR))" in query
+    assert params[1] == datetime(2026, 11, 18, 16)
 
 
 def test_product_sales_report(mock_reports):
@@ -139,9 +180,14 @@ def test_product_sales_report(mock_reports):
     assert "JOIN products p" in query
     assert "JOIN categories c" in query
     assert "c.category_name" in query
+    assert "c.category_name," in query.split("FROM", 1)[0]
     assert "c.category_name" in query.split("GROUP BY", 1)[1]
     assert "t.status = 'Completed'" in query
-    assert "SUM(ti.quantity)" in query
+    assert "ti.line_status = 'Active'" in query
+    assert "SUM(ti.quantity - ti.voided_quantity)" in query
+    assert "SUM(ti.voided_quantity)" in query
+    assert "SUM(ti.voided_amount)" in query
+    assert "ti.line_total - ti.voided_quantity * ti.unit_price" in query
     assert "gross_revenue DESC" in query
     assert len(params) == 2
 
@@ -156,6 +202,7 @@ def test_payment_method_report(mock_reports):
     assert "FROM payment_methods pm" in query
     assert "LEFT JOIN transactions t" in query
     assert "t.status = 'Completed'" in query
+    assert "t.total_due - t.voided_total" in query
     assert "GROUP BY pm.payment_method_id" in query
     assert len(params) == 2
 
@@ -169,7 +216,11 @@ def test_cashier_sales_report(mock_reports):
 
     assert "u.role = 'Cashier'" in query
     assert "t.status = 'Completed'" in query
-    assert "SUM(t.total_due)" in query
+    assert "AS partial_void_transactions" in query
+    assert "AS voided_transactions" in query
+    assert "AS refunded_transactions" in query
+    assert "AS gross_sales" in query
+    assert "THEN t.total_due - t.voided_total ELSE 0" in query
     assert len(params) == 2
 
 
@@ -181,7 +232,70 @@ def test_inventory_report(mock_reports):
 
     assert "p.current_stock <= p.reorder_level" in query
     assert "p.status <> 'Archived'" in query
+    assert "p.product_type = 'Raw Material'" in query
     assert "JOIN categories c" in query
+    assert params is None
+
+
+def test_inventory_movement_history_is_scoped_and_date_filtered(mock_reports):
+    report_service.get_inventory_movement_history(
+        1, "2026-11-01", "2026-11-18"
+    )
+
+    _, query, params = report_query(mock_reports)
+    assert "p.product_type = 'Raw Material'" in query
+    assert "sm.date_time >= %s" in query
+    assert "sm.date_time < %s" in query
+    assert "u.full_name AS staff_name" in query
+    assert params == (
+        datetime(2026, 10, 31, 16),
+        datetime(2026, 11, 18, 16),
+    )
+
+
+def test_inventory_pdf_stock_position_includes_all_active_products(mock_reports):
+    report_service.get_inventory_pdf_stock_position(1)
+
+    _, query, params = report_query(mock_reports)
+    assert "p.status <> 'Archived'" in query
+    assert "p.current_stock <= p.reorder_level" in query
+    assert "p.expiry_date" in query
+    assert "p.product_type = 'Raw Material'" not in query
+    assert params is None
+
+
+def test_inventory_pdf_movements_include_reversal_references_and_period(mock_reports):
+    report_service.get_inventory_pdf_movement_history(
+        1, "2026-11-01", "2026-11-18"
+    )
+
+    _, query, params = report_query(mock_reports)
+    for column in (
+        "sm.movement_id",
+        "sm.transaction_id",
+        "sm.line_no",
+        "sm.approval_request_id",
+        "sm.expiry_date",
+        "u.full_name AS staff_name",
+    ):
+        assert column in query
+    assert "p.product_type = 'Raw Material'" not in query
+    assert params == (
+        datetime(2026, 10, 31, 16),
+        datetime(2026, 11, 18, 16),
+    )
+
+
+def test_inventory_pdf_fifo_batch_query_includes_source_and_current_balance(mock_reports):
+    report_service.get_inventory_pdf_fifo_batches(1)
+
+    _, query, params = report_query(mock_reports)
+    assert "FROM stock_batches sb" in query
+    assert "sb.quantity_received" in query
+    assert "sb.quantity_remaining" in query
+    assert "sb.expiry_date" in query
+    assert "source.movement_id = sb.source_movement_id" in query
+    assert "received_by.user_id = source.user_id" in query
     assert params is None
 
 
@@ -210,17 +324,19 @@ def test_shift_cash_report(mock_reports):
     assert "FROM shifts s" in query
     assert "s.user_id" in query
     assert "AS transaction_count" in query
-    assert "COUNT(t.transaction_id)" in query
+    assert "COUNT(*) AS transaction_count" in query
+    assert "SUM(t.total_due - t.voided_total) AS cash_sales" in query
     assert "t.status = 'Completed'" in query
     assert "pm.method_name = 'Cash'" in query
-    assert "t.date_time < s.shift_date + INTERVAL 1 DAY" in query
+    assert "DATE(DATE_ADD(t.date_time, INTERVAL 8 HOUR))" in query
+    assert "shift_sales.local_shift_date = s.shift_date" in query
     assert "s.opening_cash" in query
-    assert "s.cash_sales" in query
-    assert "s.expected_cash" in query
-    assert "s.cash_difference" in query
+    assert "AS cash_sales" in query
+    assert "AS expected_cash" in query
+    assert "AS cash_difference" in query
     assert "THEN 'Open'" in query
     assert "ELSE 'Closed'" in query
-    assert len(params) == 2
+    assert len(params) == 4
 
 
 def test_void_refund_report(mock_reports):
@@ -231,8 +347,17 @@ def test_void_refund_report(mock_reports):
     _, query, params = report_query(mock_reports)
 
     assert "t.status IN ('Voided', 'Refunded')" in query
+    assert "t.status = 'Completed' AND t.voided_total > 0" in query
+    assert "'Partially Voided'" in query
+    assert "GROUP_CONCAT" in query
+    assert "t.voided_total" in query
+    assert "AS net_amount" in query
+    assert "AS voided_quantity" in query
+    assert "AS approval_count" in query
+    assert "AS last_approved_at" in query
     assert "t.void_refund_reason" in query
     assert "t.approved_by_user_id" in query
+    assert "ar.reviewed_by_user_id" in query
     assert "t.date_time >= %s" in query
     assert len(params) == 2
 
@@ -253,7 +378,11 @@ def test_discount_exception_report(mock_reports):
     assert "t.date_time" in query
     assert "dt.discount_name AS discount_type" in query
     assert "t.total_due" in query
-    assert params == (date(2026, 11, 1), date(2026, 11, 19))
+    assert "t.subtotal" in query
+    assert params == (
+        datetime(2026, 10, 31, 16),
+        datetime(2026, 11, 18, 16),
+    )
 
 
 def test_pending_request_report_matches_transaction_or_request_date(mock_reports):
@@ -272,11 +401,15 @@ def test_pending_request_report_matches_transaction_or_request_date(mock_reports
     assert "t.transaction_id" in query
     assert "t.order_number" in query
     assert "ar.request_type" in query
+    assert "ar.line_no" in query
+    assert "ar.requested_quantity" in query
     assert "ar.reason" in query
     assert "ar.requested_at" in query
     assert params == (
-        date(2026, 11, 1), date(2026, 11, 19),
-        date(2026, 11, 1), date(2026, 11, 19),
+        datetime(2026, 10, 31, 16),
+        datetime(2026, 11, 18, 16),
+        datetime(2026, 10, 31, 16),
+        datetime(2026, 11, 18, 16),
     )
 
 
