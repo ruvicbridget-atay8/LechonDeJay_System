@@ -46,11 +46,9 @@ def test_session_lifetime_is_five_minutes_and_refreshes_on_request():
         "http://localhost:5500",
         "http://localhost:8080",
         "http://127.0.0.1:8080",
-        "https://lechondejay-system.onrender.com",
-        "https://lechon-de-jay-system.onrender.com",
     ],
 )
-def test_docker_frontend_origins_can_use_session_api(origin):
+def test_local_frontend_origins_can_use_session_api(origin):
     response = app.test_client().get("/health", headers={"Origin": origin})
 
     assert response.headers["Access-Control-Allow-Origin"] == origin
@@ -59,7 +57,7 @@ def test_docker_frontend_origins_can_use_session_api(origin):
 
 # Ensures cross-origin JSON POST preflights include a browser cache duration.
 def test_json_post_preflight_is_cached():
-    origin = "https://lechondejay-system.onrender.com"
+    origin = "http://localhost:5500"
     response = app.test_client().options(
         "/transactions/checkout",
         headers={

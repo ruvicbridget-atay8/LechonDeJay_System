@@ -5,7 +5,7 @@ const readData = (id) =>
   JSON.parse(document.getElementById(id)?.textContent || "[]");
 
 const LOCAL_API_BASE_URL = "http://127.0.0.1:5000";
-const PRODUCTION_API_BASE_URL = "https://lechon-de-jay-system.onrender.com";
+const PRODUCTION_API_BASE_URL = "";
 export const INACTIVITY_LOGOUT_MESSAGE =
   "You were logged out due to inactivity.";
 

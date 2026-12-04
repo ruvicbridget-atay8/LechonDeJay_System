@@ -8,10 +8,10 @@ accounts, and approval workflows.
 
 - Frontend: HTML, CSS, and JavaScript
 - Backend: Python 3.12 and Flask
-- Database: MySQL 8.0
+- Database: MySQL 8.0 (Railway in production)
 - Image storage: Cloudinary
 - Containerization: Docker
-- Deployment: Render
+- Deployment: Vercel (application), Railway (MySQL)
 
 ## Features
 
@@ -90,6 +90,31 @@ To remove the MySQL data volume as well:
 docker compose down -v
 ```
 
+## Vercel Deployment
+
+Deploy this repository as one Vercel project with the repository root as the
+project root. Vercel runs the Flask app from `server.py`; `vercel.json` builds
+the static frontend into `public/` so Vercel can serve it alongside the API.
+
+Add these environment variables to the Vercel project:
+
+```text
+FLASK_ENV=production
+DB_HOST=<Railway public MySQL host>
+DB_PORT=<Railway public MySQL port>
+DB_USER=<Railway MySQL user>
+DB_PASSWORD=<Railway MySQL password>
+DB_NAME=lechondejay_db
+SECRET_KEY=<long random secret>
+CLOUDINARY_CLOUD_NAME=<Cloudinary cloud name>
+CLOUDINARY_API_KEY=<Cloudinary API key>
+CLOUDINARY_API_SECRET=<Cloudinary API secret>
+```
+
+Use the Railway database's public TCP host and port so Vercel can connect; a
+Railway private hostname is not reachable from Vercel. The frontend and API
+share the Vercel origin, while MySQL remains on Railway.
+
 ## Local Python and MySQL Setup
 
 1. Create a MySQL database named `lechondejay_db`.
@@ -121,8 +146,8 @@ python run.py
 ```
 
 5. Serve `frontend/` with VS Code Live Server or another static HTTP server.
-   For local API requests, set `API_BASE_URL` in
-   `frontend/scripts/api.js` to `http://127.0.0.1:5000`.
+   When served from localhost, the frontend automatically uses
+   `http://127.0.0.1:5000` for API requests.
 
 The backend requires `SECRET_KEY` and MySQL connection settings. Image uploads
 require valid Cloudinary credentials.
@@ -135,9 +160,6 @@ The MySQL seed data creates development accounts for testing:
 |---------|------------|----------------|
 | Admin   | `admin`    | `Admin@123`    |
 | Cashier | `cashier1` | `Cashier@123`  |
-
-**Note:** The test application may take time to load every time it starts because
-it is hosted on a free-tier service that spins down while inactive.
 
 These accounts are for local development and Docker testing only. Change or
 remove them before using the system in a production environment.
