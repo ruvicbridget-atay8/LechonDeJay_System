@@ -26,6 +26,7 @@ LOGO_PATH = next(
     (
         path
         for path in (
+            Path(__file__).resolve().parents[2] / "assets" / "logo.png",
             Path(__file__).resolve().parents[2] / "frontend" / "assets" / "logo.png",
             Path(__file__).resolve().parents[3] / "frontend" / "assets" / "logo.png",
         )
