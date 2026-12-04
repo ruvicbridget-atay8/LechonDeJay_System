@@ -1,7 +1,6 @@
 .env
 .vscode
 .vercel/
-/public/
 __pycache__/
 *.pyc
 venv/
